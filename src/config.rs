@@ -1,7 +1,75 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `data` to `dest` via a unique same-directory temporary file created with
+/// `O_CREAT | O_EXCL` (`create_new(true)`), preventing symlink clobbering and partial writes.
+pub fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("modeltorrent");
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".{base_name}.{pid}.{nanos}.{seq}.tmp"));
+
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(data).and_then(|_| file.sync_all()) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err).with_context(|| {
+                        format!("failed to write temporary file {}", tmp_path.display())
+                    });
+                }
+                drop(file);
+                if let Err(err) = std::fs::rename(&tmp_path, dest) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to atomically move {} to {}",
+                            tmp_path.display(),
+                            dest.display()
+                        )
+                    });
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to create temporary file {}", tmp_path.display())
+                });
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "failed to allocate unique temporary file in {} after 64 attempts",
+        parent.display()
+    )
+}
 
 /// Default public OpenWeight-friendly BitTorrent trackers (UDP & HTTPS).
 pub const DEFAULT_TRACKERS: &[&str] = &[
@@ -88,16 +156,10 @@ impl AppConfig {
         self.save_to(&path)
     }
 
-    /// Persist configuration to an explicit file path.
+    /// Persist configuration to an explicit file path atomically.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)
-            .with_context(|| format!("failed to write config file {}", path.display()))?;
-        Ok(())
+        atomic_write_bytes(path, json.as_bytes())
     }
 }
 
@@ -176,5 +238,23 @@ mod tests {
         assert_eq!(parse_rate_bps("4096").unwrap(), 4096);
         assert!(parse_rate_bps("0").is_err());
         assert!(parse_rate_bps("-5M").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_clobber_planted_tmp_symlink() {
+        use std::os::unix::fs::symlink;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+
+        let dest = dir.path().join("seed.json");
+        symlink(&victim, dir.path().join("seed.tmp")).unwrap();
+
+        atomic_write_bytes(&dest, br#"{"ok":true}"#).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&dest).unwrap(), br#"{"ok":true}"#);
     }
 }

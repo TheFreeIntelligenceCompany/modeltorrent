@@ -356,9 +356,8 @@ pub fn upsert_local_entry(path: &Path, entry: CatalogEntry) -> Result<()> {
         version: 1,
         models: entries,
     };
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&feed)?)?;
-    std::fs::rename(&tmp, path)?;
+    let json = serde_json::to_string_pretty(&feed)?;
+    crate::config::atomic_write_bytes(path, json.as_bytes())?;
     Ok(())
 }
 

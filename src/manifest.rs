@@ -436,11 +436,7 @@ pub fn write_manifest(root: &Path, manifest: &OpenWeightManifest) -> Result<Path
         PathBuf::from(os)
     };
     let json = serde_json::to_string_pretty(manifest)?;
-    let tmp = dest.with_extension("json.tmp");
-    std::fs::write(&tmp, json)
-        .with_context(|| format!("failed to write temporary manifest {}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest)
-        .with_context(|| format!("failed to move manifest to {}", dest.display()))?;
+    crate::config::atomic_write_bytes(&dest, json.as_bytes())?;
     Ok(dest)
 }
 

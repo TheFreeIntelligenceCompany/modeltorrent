@@ -409,17 +409,8 @@ async fn load_merged_catalog(cfg: &AppConfig, explicit_sources: &[String]) -> Re
 }
 
 fn write_ready_file(path: &Path, value: &serde_json::Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
-        .with_context(|| format!("failed to write temp ready file {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to atomically move ready file to {}", path.display()))?;
-    Ok(())
+    let json = serde_json::to_string_pretty(value)?;
+    crate::config::atomic_write_bytes(path, json.as_bytes())
 }
 
 async fn cmd_search(cfg: &AppConfig, args: SearchArgs, as_json: bool) -> Result<()> {

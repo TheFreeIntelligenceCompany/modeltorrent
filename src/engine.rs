@@ -354,24 +354,27 @@ pub fn inspect_torrent_bytes(bytes: &[u8]) -> Result<TorrentInspection> {
         .unwrap_or_else(|| infohash.clone());
     let piece_length = parsed.info.data.piece_length;
 
+    let trackers: Vec<String> = parsed
+        .iter_announce()
+        .map(|t| String::from_utf8_lossy(t.as_ref()).into_owned())
+        .collect();
+
+    let validated = parsed
+        .info
+        .data
+        .validate()
+        .context("invalid .torrent info dictionary")?;
+
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
-    for f in parsed.info.data.iter_file_details_raw(None)? {
-        let path = f
-            .filename
-            .to_string()
-            .unwrap_or_else(|_| "<invalid-utf8>".to_string());
+    for f in validated.iter_file_details() {
+        let path = f.filename.to_string();
         total_bytes = total_bytes.saturating_add(f.len);
         files.push(TorrentFileSummary {
             path,
             length: f.len,
         });
     }
-
-    let trackers: Vec<String> = parsed
-        .iter_announce()
-        .map(|t| String::from_utf8_lossy(t.as_ref()).into_owned())
-        .collect();
 
     let magnet_uri = build_magnet_uri(&infohash, Some(&name), &trackers);
 

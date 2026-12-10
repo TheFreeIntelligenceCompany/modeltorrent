@@ -7,9 +7,9 @@ use anyhow::{Context, Result};
 use librqbit::limits::LimitsConfig;
 use librqbit::spawn_utils::BlockingSpawner;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBuf, CreateTorrentOptions,
-    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -341,21 +341,22 @@ impl ModelTorrentEngine {
 
 /// Inspect a `.torrent` file from raw bytes without starting a BitTorrent session.
 pub fn inspect_torrent_bytes(bytes: &[u8]) -> Result<TorrentInspection> {
-    let parsed = librqbit::torrent_from_bytes::<ByteBuf>(bytes)
-        .context("failed to parse .torrent metainfo")?;
+    let parsed =
+        librqbit::torrent_from_bytes(bytes).context("failed to parse .torrent metainfo")?;
 
     let infohash = parsed.info_hash.as_string();
     let name = parsed
         .info
+        .data
         .name
         .as_ref()
         .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
         .unwrap_or_else(|| infohash.clone());
-    let piece_length = parsed.info.piece_length;
+    let piece_length = parsed.info.data.piece_length;
 
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
-    for f in parsed.info.iter_file_details()? {
+    for f in parsed.info.data.iter_file_details()? {
         let path = f
             .filename
             .to_string()

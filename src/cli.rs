@@ -12,8 +12,11 @@ use crate::docs::{build_schema, render_guide_text};
 use crate::engine::{
     inspect_torrent_bytes, snapshot_stats, DownloadOptions, EngineConfig, ModelTorrentEngine,
 };
-use crate::error::AppError;
-use crate::manifest::{build_manifest, verify_directory, write_manifest, ManifestBuildOptions};
+use crate::error::{AppError, ExitCode};
+use crate::manifest::{
+    build_manifest, plan_publish, verify_directory, write_manifest, ManifestBuildOptions,
+    ModelFormat,
+};
 use crate::ui::{
     create_download_bar, format_bytes, format_speed, render_catalog_table,
     render_torrent_inspection, render_verification_report, update_download_bar,
@@ -29,7 +32,7 @@ use crate::ui::{
     after_help = "QUICKSTART:\n  modeltorrent search qwen --format gguf\n  modeltorrent publish ./my-openweight-model --license Apache-2.0 --seed\n  modeltorrent get ./my-openweight-model.torrent --verify\n  modeltorrent guide          # Full human & agent cookbook\n  modeltorrent schema         # Machine-readable JSON command contract"
 )]
 pub struct Cli {
-    /// Emit machine-readable JSON output (errors also emit structured JSON).
+    /// Emit a single machine-readable JSON document on stdout (errors also emit structured JSON).
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -43,6 +46,16 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub fn is_ndjson(&self) -> bool {
+        match &self.command {
+            Command::Get(a) => a.ndjson,
+            Command::Seed(a) => a.ndjson,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,14 +76,14 @@ pub enum Command {
     #[command(
         visible_alias = "download",
         visible_alias = "pull",
-        after_help = "EXAMPLES:\n  modeltorrent get ./model.torrent --dry-run\n  modeltorrent get ./model.torrent --output ./models --only 'Q4_K_M' --verify\n  modeltorrent get ./model.torrent --peer 10.0.0.2:6881 --no-dht --no-trackers --ndjson"
+        after_help = "EXAMPLES:\n  modeltorrent get ./model.torrent --dry-run\n  modeltorrent get ./model.torrent --output ./models --verify\n  modeltorrent get ./model.torrent --output ./models --only 'Q4_K_M'\n  modeltorrent get ./model.torrent --peer 10.0.0.2:6881 --no-dht --no-trackers --ndjson"
     )]
     Get(GetArgs),
 
     /// Package a local OpenWeight model directory/file into a .torrent + SHA-256 manifest.
     #[command(
         visible_alias = "create",
-        after_help = "EXAMPLES:\n  modeltorrent publish ./my-openweight-model --license Apache-2.0\n  modeltorrent publish ./my-openweight-model --seed --listen-port 6881 --ready-file /tmp/seed.json"
+        after_help = "EXAMPLES:\n  modeltorrent publish ./my-openweight-model --license Apache-2.0\n  modeltorrent publish ./my-openweight-model --license Apache-2.0 --seed --listen-port 6881 --ready-file /tmp/seed.json"
     )]
     Publish(PublishArgs),
 
@@ -140,12 +153,15 @@ pub struct InfoArgs {
 pub struct GetArgs {
     /// Catalog model ID, magnet URI, HTTP(S) .torrent URL, or local .torrent file path.
     pub source: String,
-    /// Destination directory for downloaded OpenWeight model files.
+    /// Parent directory where the model's per-torrent folder will be downloaded.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
-    /// Only download files matching this regex (e.g. "Q4_K_M\\.gguf$" or "config\\.json").
+    /// Only download files matching this regex (cannot be combined with full-directory --verify).
     #[arg(long)]
     pub only: Option<String>,
+    /// Allow overwriting existing files (required when resuming into an existing directory).
+    #[arg(long)]
+    pub overwrite: bool,
     /// Preview resolved source and file list without downloading anything to disk.
     #[arg(long)]
     pub dry_run: bool,
@@ -179,11 +195,11 @@ pub struct GetArgs {
     /// Disable UPnP port forwarding.
     #[arg(long)]
     pub no_upnp: bool,
-    /// Verify modeltorrent.json SHA-256 manifest automatically after download.
+    /// Strictly verify modeltorrent.json SHA-256 manifest after download (fails exit 3 if missing/invalid).
     #[arg(long)]
     pub verify: bool,
-    /// Emit newline-delimited JSON progress snapshots while downloading (great for agents/UIs).
-    #[arg(long)]
+    /// Emit typed newline-delimited JSON events (`progress`, `complete`, `error`); conflicts with --json.
+    #[arg(long, conflicts_with = "json")]
     pub ndjson: bool,
     /// Maximum seconds to wait for download completion before timing out (0 = no timeout).
     #[arg(long, default_value_t = 0)]
@@ -195,7 +211,7 @@ pub struct GetArgs {
 
 #[derive(Debug, Args)]
 pub struct PublishArgs {
-    /// Path to an OpenWeight model directory or single weight file (.gguf / .safetensors).
+    /// Path to an OpenWeight model directory or single weight file (.gguf / .safetensors / .onnx).
     pub path: PathBuf,
     /// Output path for the generated .torrent file (defaults to <name>.torrent).
     #[arg(short, long)]
@@ -206,8 +222,8 @@ pub struct PublishArgs {
     /// Model family (e.g. llama, qwen, deepseek, mistral).
     #[arg(long)]
     pub family: Option<String>,
-    /// OpenWeight license identifier (default: Apache-2.0).
-    #[arg(long, default_value = "Apache-2.0")]
+    /// OpenWeight license identifier (required, e.g. "Apache-2.0", "MIT", "Llama-3.3-Community").
+    #[arg(long)]
     pub license: String,
     /// Quantization tag override (auto-detected from filenames if omitted).
     #[arg(long)]
@@ -227,7 +243,10 @@ pub struct PublishArgs {
     /// Skip writing modeltorrent.json SHA-256 manifest before hashing the torrent.
     #[arg(long)]
     pub no_manifest: bool,
-    /// Preview manifest and torrent plan without writing files or starting a session.
+    /// Allow publishing even if no .gguf/.safetensors/.onnx weights are detected.
+    #[arg(long)]
+    pub allow_unknown_format: bool,
+    /// Preview manifest and torrent plan without hashing multi-GB files or writing to disk.
     #[arg(long)]
     pub dry_run: bool,
     /// Register the published OpenWeight model in your local catalog.
@@ -251,7 +270,7 @@ pub struct PublishArgs {
     /// Disable UPnP when --seed is active.
     #[arg(long)]
     pub no_upnp: bool,
-    /// Write atomic JSON readiness info ({infohash, magnet_uri, listen_port, torrent_path}) once seeding starts.
+    /// Write atomic JSON readiness info once the seed is LIVE (requires --seed).
     #[arg(long)]
     pub ready_file: Option<PathBuf>,
 }
@@ -281,10 +300,10 @@ pub struct SeedArgs {
     /// Disable UPnP port forwarding.
     #[arg(long)]
     pub no_upnp: bool,
-    /// Emit newline-delimited JSON seeding telemetry snapshots.
-    #[arg(long)]
+    /// Emit typed newline-delimited JSON seeding events (`ready`, `progress`, `error`); conflicts with --json.
+    #[arg(long, conflicts_with = "json")]
     pub ndjson: bool,
-    /// Write atomic JSON readiness info ({infohash, magnet_uri, listen_port}) once listener is bound.
+    /// Write atomic JSON readiness info once the seed is LIVE.
     #[arg(long)]
     pub ready_file: Option<PathBuf>,
 }
@@ -351,7 +370,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Get(args) => cmd_get(&cfg, args, cli.json, interactive).await,
         Command::Publish(args) => cmd_publish(&cfg, args, cli.json, interactive).await,
         Command::Seed(args) => cmd_seed(&cfg, args, cli.json, interactive).await,
-        Command::Verify(args) => cmd_verify(args, cli.json),
+        Command::Verify(args) => cmd_verify(args, cli.json).await,
         Command::List(args) => cmd_list(&cfg, args, cli.json),
         Command::Catalog(args) => {
             cmd_catalog(&mut cfg, cli.config.as_deref(), args, cli.json).await
@@ -362,13 +381,23 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn load_merged_catalog(cfg: &AppConfig, extra_sources: &[String]) -> Result<ModelCatalog> {
+async fn load_merged_catalog(cfg: &AppConfig, explicit_sources: &[String]) -> Result<ModelCatalog> {
     let mut catalog = ModelCatalog::builtin();
-    let _ = catalog.load_file(&cfg.local_catalog_path());
-    for src in cfg.catalog_sources.iter().chain(extra_sources.iter()) {
+    let local_path = cfg.local_catalog_path();
+    if local_path.exists() {
+        catalog.load_file(&local_path)?;
+    }
+    for src in &cfg.catalog_sources {
         if let Err(err) = catalog.load_source(src).await {
-            tracing::warn!("failed to load catalog source '{src}': {err}");
+            tracing::warn!("failed to load configured catalog source '{src}': {err}");
         }
+    }
+    // Explicitly passed `--catalog` sources fail fast so callers never silently get partial results.
+    for src in explicit_sources {
+        catalog
+            .load_source(src)
+            .await
+            .with_context(|| format!("failed to load requested catalog source '{src}'"))?;
     }
     Ok(catalog)
 }
@@ -434,7 +463,12 @@ async fn cmd_info(cfg: &AppConfig, args: InfoArgs, as_json: bool) -> Result<()> 
                 println!("Upstream Source  : {url}");
             }
             println!("Description      : {}", entry.description);
-            println!("Magnet URI       : {}", entry.magnet);
+            match &entry.magnet {
+                Some(m) => println!("Magnet URI       : {m}"),
+                None => println!(
+                    "Swarm Status     : metadata-only (add a community feed with `modeltorrent catalog add` or publish your own)"
+                ),
+            }
         }
         return Ok(());
     }
@@ -443,7 +477,10 @@ async fn cmd_info(cfg: &AppConfig, args: InfoArgs, as_json: bool) -> Result<()> 
         if as_json {
             println!(
                 "{}",
-                serde_json::json!({ "type": "magnet", "uri": args.source })
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": "magnet",
+                    "uri": args.source
+                }))?
             );
         } else {
             println!("Magnet URI: {}", args.source);
@@ -469,18 +506,40 @@ async fn cmd_get(
     as_json: bool,
     interactive: bool,
 ) -> Result<()> {
+    if args.only.is_some() && args.verify {
+        return Err(AppError::usage(
+            "cannot combine --only with --verify because partial downloads omit files required by modeltorrent.json",
+        )
+        .with_hint("Download the complete model with --verify, or omit --verify for selective --only pulls.")
+        .into());
+    }
+
     let catalog = load_merged_catalog(cfg, &args.catalog).await?;
     let resolved_entry = catalog.get(&args.source).cloned();
     let resolved_source = if let Some(entry) = &resolved_entry {
-        if !as_json && !args.ndjson {
-            println!(
-                "Resolved OpenWeight catalog entry '{}' ({}, {})",
-                entry.name,
-                entry.license,
-                format_bytes(entry.size_bytes)
-            );
+        match &entry.magnet {
+            Some(m) if entry.is_downloadable() => {
+                if !as_json && !args.ndjson {
+                    println!(
+                        "Resolved OpenWeight catalog entry '{}' ({}, {})",
+                        entry.name,
+                        entry.license,
+                        format_bytes(entry.size_bytes)
+                    );
+                }
+                m.clone()
+            }
+            _ => {
+                return Err(AppError::not_found(format!(
+                    "OpenWeight catalog entry '{}' is metadata-only and has no verified swarm magnet yet",
+                    entry.id
+                ))
+                .with_hint(
+                    "Add a verified community catalog (`modeltorrent catalog add <url-or-file>`) or pass a .torrent / magnet directly.",
+                )
+                .into());
+            }
         }
-        entry.magnet.clone()
     } else {
         args.source.clone()
     };
@@ -535,9 +594,10 @@ async fn cmd_get(
         .transpose()
         .map_err(|e| AppError::usage(e.to_string()))?;
 
+    // Isolate one-shot CLI sessions (no shared session.json across concurrent `get` calls).
     let engine = ModelTorrentEngine::start(EngineConfig {
         output_dir: output_dir.clone(),
-        persistence_dir: Some(cfg.session_persistence_dir()),
+        persistence_dir: None,
         disable_dht: args.no_dht,
         disable_trackers: args.no_trackers,
         enable_upnp: !args.no_upnp,
@@ -547,13 +607,15 @@ async fn cmd_get(
     })
     .await?;
 
+    // Leave `output_folder: None` so librqbit automatically isolates multi-file torrents into
+    // `<output_dir>/<validated_torrent_name>` without colliding across downloads!
     let handle = engine
         .add_source(
             &resolved_source,
             DownloadOptions {
-                output_folder: Some(output_dir.clone()),
+                output_folder: None,
                 only_files_regex: args.only,
-                overwrite: true,
+                overwrite: args.overwrite,
                 paused: false,
                 disable_trackers: args.no_trackers,
                 initial_peers: args.peers,
@@ -561,6 +623,8 @@ async fn cmd_get(
             },
         )
         .await?;
+
+    let torrent_output_dir = handle.output_folder().to_path_buf();
 
     let pb = if interactive && !args.ndjson {
         Some(create_download_bar(handle.stats().total_bytes))
@@ -576,18 +640,27 @@ async fn cmd_get(
         None
     };
 
+    let mut interrupted = false;
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                interrupted = true;
                 if let Some(bar) = &pb {
-                    bar.finish_with_message("Interrupted — saving fastresume state");
+                    bar.finish_with_message("Interrupted");
                 }
                 break;
             }
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                 let snap = snapshot_stats(&handle);
                 if args.ndjson {
-                    println!("{}", serde_json::to_string(&snap)?);
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "event": "progress",
+                            "stats": snap,
+                        }))?
+                    );
                 }
                 if let Some(err) = &snap.error {
                     if let Some(bar) = &pb {
@@ -643,55 +716,78 @@ async fn cmd_get(
     let final_snap = snapshot_stats(&handle);
     engine.stop().await;
 
-    if args.verify {
-        let verify_target = locate_manifest_dir(&output_dir);
-        let report = verify_directory(&verify_target);
-        match report {
-            Ok(rep) => {
-                if as_json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "transfer": final_snap, "verification": rep })
-                    );
-                } else if !args.ndjson {
-                    println!("{}", render_verification_report(&rep));
-                }
-                if !rep.is_ok() {
-                    return Err(AppError::verification_failed(
-                        "OpenWeight manifest verification failed",
-                    )
-                    .into());
-                }
-                return Ok(());
-            }
-            Err(e) => {
-                if !as_json {
-                    eprintln!("Note: skipping manifest verification ({e})");
-                }
-            }
-        }
+    if interrupted && !final_snap.finished {
+        return Err(AppError::interrupted(format!(
+            "download interrupted before completion ({}/{} bytes)",
+            final_snap.progress_bytes, final_snap.total_bytes
+        ))
+        .into());
     }
 
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&final_snap)?);
+    if args.verify {
+        let verify_path = torrent_output_dir.clone();
+        let report = tokio::task::spawn_blocking(move || verify_directory(&verify_path))
+            .await
+            .context("verification worker panicked")?
+            .map_err(|e| {
+                AppError::verification_failed(format!("OpenWeight manifest verification error: {e}"))
+            })?;
+
+        if !report.is_ok() {
+            if !as_json && !args.ndjson {
+                println!("{}", render_verification_report(&report));
+            }
+            return Err(AppError::verification_failed(
+                "OpenWeight manifest verification failed",
+            )
+            .with_details(serde_json::to_value(&report)?)
+            .into());
+        }
+
+        if args.ndjson {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "event": "complete",
+                    "output_dir": torrent_output_dir,
+                    "transfer": final_snap,
+                    "verification": report,
+                }))?
+            );
+        } else if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "output_dir": torrent_output_dir,
+                    "transfer": final_snap,
+                    "verification": report,
+                }))?
+            );
+        } else {
+            println!("{}", render_verification_report(&report));
+        }
+        return Ok(());
+    }
+
+    if args.ndjson {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "event": "complete",
+                "output_dir": torrent_output_dir,
+                "transfer": final_snap,
+            }))?
+        );
+    } else if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "output_dir": torrent_output_dir,
+                "transfer": final_snap,
+            }))?
+        );
     }
     Ok(())
-}
-
-/// Find `modeltorrent.json` either directly in `output_dir` or one level down in a torrent subdir.
-fn locate_manifest_dir(output_dir: &Path) -> PathBuf {
-    if output_dir.join(crate::manifest::MANIFEST_FILENAME).exists() {
-        return output_dir.to_path_buf();
-    }
-    if let Ok(entries) = std::fs::read_dir(output_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() && p.join(crate::manifest::MANIFEST_FILENAME).exists() {
-                return p;
-            }
-        }
-    }
-    output_dir.to_path_buf()
 }
 
 async fn cmd_publish(
@@ -700,6 +796,16 @@ async fn cmd_publish(
     as_json: bool,
     interactive: bool,
 ) -> Result<()> {
+    if args.ready_file.is_some() && !args.seed {
+        return Err(
+            AppError::usage("--ready-file requires --seed when using `publish`").into(),
+        );
+    }
+    if args.license.trim().is_empty() {
+        return Err(
+            AppError::usage("--license must be a non-empty OpenWeight license identifier").into(),
+        );
+    }
     if !args.path.exists() {
         return Err(
             AppError::not_found(format!("path not found: {}", args.path.display())).into(),
@@ -707,23 +813,12 @@ async fn cmd_publish(
     }
     let canonical = args.path.canonicalize()?;
 
-    let manifest = if !args.no_manifest {
-        let m = build_manifest(
-            &canonical,
-            &ManifestBuildOptions {
-                name: args.name.clone(),
-                family: args.family.clone(),
-                license: Some(args.license.clone()),
-                quantization: args.quant.clone(),
-                parameters: args.params.clone(),
-            },
-        )?;
-        if !args.dry_run {
-            write_manifest(&canonical, &m)?;
-        }
-        Some(m)
-    } else {
-        None
+    let manifest_opts = ManifestBuildOptions {
+        name: args.name.clone(),
+        family: args.family.clone(),
+        license: Some(args.license.clone()),
+        quantization: args.quant.clone(),
+        parameters: args.params.clone(),
     };
 
     let mut trackers = if args.no_default_trackers {
@@ -749,6 +844,19 @@ async fn cmd_publish(
         .unwrap_or_else(|| PathBuf::from(format!("{default_torrent_name}.torrent")));
 
     if args.dry_run {
+        let plan_path = canonical.clone();
+        let plan_opts = manifest_opts.clone();
+        let plan = tokio::task::spawn_blocking(move || plan_publish(&plan_path, &plan_opts))
+            .await
+            .context("publish plan worker panicked")??;
+
+        if plan.format == ModelFormat::Unknown && !args.allow_unknown_format {
+            return Err(AppError::usage(
+                "no recognized OpenWeight model weights (.gguf, .safetensors, .onnx) found; pass --allow-unknown-format to override",
+            )
+            .into());
+        }
+
         if as_json {
             println!(
                 "{}",
@@ -757,26 +865,45 @@ async fn cmd_publish(
                     "source_path": canonical,
                     "torrent_output": torrent_out,
                     "trackers": trackers,
-                    "manifest": manifest,
+                    "plan": plan,
                 }))?
             );
         } else {
-            println!("Dry run — no files written:");
+            println!("Dry run — no files hashed or written:");
             println!("  Source Path    : {}", canonical.display());
             println!("  Torrent Output : {}", torrent_out.display());
             println!("  Trackers       : {}", trackers.len());
-            if let Some(m) = &manifest {
-                println!(
-                    "  Manifest       : {} ({}, {} files, {})",
-                    m.name,
-                    m.format,
-                    m.files.len(),
-                    format_bytes(m.total_bytes)
-                );
-            }
+            println!(
+                "  Model Plan     : {} ({}, {} files, {}, piece {})",
+                plan.name,
+                plan.format,
+                plan.file_count,
+                format_bytes(plan.total_bytes),
+                format_bytes(plan.recommended_piece_length as u64)
+            );
         }
         return Ok(());
     }
+
+    let manifest = if !args.no_manifest {
+        let m_path = canonical.clone();
+        let m_opts = manifest_opts.clone();
+        let m = tokio::task::spawn_blocking(move || build_manifest(&m_path, &m_opts))
+            .await
+            .context("manifest hashing worker panicked")??;
+
+        if m.format == ModelFormat::Unknown && !args.allow_unknown_format {
+            return Err(AppError::usage(
+                "no recognized OpenWeight model weights (.gguf, .safetensors, .onnx) found; pass --allow-unknown-format to override",
+            )
+            .into());
+        }
+
+        write_manifest(&canonical, &m)?;
+        Some(m)
+    } else {
+        None
+    };
 
     let session_root = canonical
         .parent()
@@ -810,6 +937,11 @@ async fn cmd_publish(
         )
         .await?;
 
+    // Wait until the seeder is genuinely LIVE and finished checking pieces before announcing readiness!
+    if let Some(h) = &handle {
+        ModelTorrentEngine::wait_until_live(h, true, Duration::from_secs(120)).await?;
+    }
+
     if args.register {
         let slug = created
             .name
@@ -823,7 +955,7 @@ async fn cmd_publish(
             format: manifest
                 .as_ref()
                 .map(|m| m.format.to_string())
-                .unwrap_or_else(|| "unknown".into()),
+                .unwrap_or_else(|| "gguf".into()),
             quantization: manifest
                 .as_ref()
                 .and_then(|m| m.quantization.clone())
@@ -831,7 +963,7 @@ async fn cmd_publish(
                 .unwrap_or_else(|| "unknown".into()),
             license: args.license,
             size_bytes: manifest.as_ref().map(|m| m.total_bytes).unwrap_or(0),
-            magnet: created.magnet_uri.clone(),
+            magnet: Some(created.magnet_uri.clone()),
             source_url: None,
             description: "Locally published OpenWeight model.".into(),
             tags: vec!["openweight".into(), "local".into()],
@@ -841,6 +973,7 @@ async fn cmd_publish(
 
     let listen_port = engine.listen_port();
     let payload = serde_json::json!({
+        "status": if args.seed { "seeding" } else { "published" },
         "torrent": created,
         "manifest": manifest,
         "listen_port": listen_port,
@@ -869,17 +1002,19 @@ async fn cmd_publish(
         println!("  Magnet URI   : {}", created.magnet_uri);
     }
 
-    if let Some(h) = handle {
+    let seed_result = if let Some(h) = handle {
         if !as_json {
             if let Some(port) = listen_port {
-                println!("  Seeding Port : {port} (Ctrl+C to stop)");
+                println!("  Seeding Port : {port} (live — Ctrl+C to stop)");
             }
         }
-        wait_until_ctrl_c(&h, as_json, false, interactive).await;
-    }
+        wait_until_ctrl_c(&h, as_json, false, interactive).await
+    } else {
+        Ok(())
+    };
 
     engine.stop().await;
-    Ok(())
+    seed_result
 }
 
 async fn cmd_seed(
@@ -962,8 +1097,12 @@ async fn cmd_seed(
         )
     };
 
+    // Wait until librqbit finishes piece verification and enters live seeding state.
+    ModelTorrentEngine::wait_until_live(&handle, true, Duration::from_secs(120)).await?;
+
     let listen_port = engine.listen_port();
     let ready_payload = serde_json::json!({
+        "event": "ready",
         "status": "seeding",
         "infohash": infohash,
         "magnet_uri": magnet_uri,
@@ -979,7 +1118,7 @@ async fn cmd_seed(
     } else if args.ndjson {
         println!("{}", serde_json::to_string(&ready_payload)?);
     } else {
-        println!("Seeding OpenWeight model:");
+        println!("Seeding OpenWeight model (LIVE):");
         println!("  InfoHash   : {infohash}");
         println!("  Magnet URI : {magnet_uri}");
         if let Some(port) = listen_port {
@@ -987,9 +1126,9 @@ async fn cmd_seed(
         }
     }
 
-    wait_until_ctrl_c(&handle, as_json, args.ndjson, interactive).await;
+    let seed_result = wait_until_ctrl_c(&handle, as_json, args.ndjson, interactive).await;
     engine.stop().await;
-    Ok(())
+    seed_result
 }
 
 async fn wait_until_ctrl_c(
@@ -997,19 +1136,25 @@ async fn wait_until_ctrl_c(
     as_json: bool,
     ndjson: bool,
     interactive: bool,
-) {
+) -> Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 if interactive && !as_json && !ndjson {
                     println!("\nStopping seed session gracefully...");
                 }
-                break;
+                return Ok(());
             }
             _ = tokio::time::sleep(Duration::from_secs(2)) => {
                 let snap = snapshot_stats(handle);
+                if let Some(err) = snap.error {
+                    anyhow::bail!("seeding torrent entered error state: {err}");
+                }
                 if ndjson {
-                    if let Ok(line) = serde_json::to_string(&snap) {
+                    if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                        "event": "progress",
+                        "stats": snap,
+                    })) {
                         println!("{line}");
                     }
                 } else if interactive && !as_json {
@@ -1026,24 +1171,36 @@ async fn wait_until_ctrl_c(
     }
 }
 
-fn cmd_verify(args: VerifyArgs, as_json: bool) -> Result<()> {
+async fn cmd_verify(args: VerifyArgs, as_json: bool) -> Result<()> {
     if !args.path.exists() {
         return Err(
             AppError::not_found(format!("path not found: {}", args.path.display())).into(),
         );
     }
-    let report = verify_directory(&args.path)?;
+    let path = args.path.clone();
+    let report = tokio::task::spawn_blocking(move || verify_directory(&path))
+        .await
+        .context("verification worker panicked")?
+        .map_err(|e| {
+            AppError::verification_failed(format!("OpenWeight manifest verification error: {e}"))
+        })?;
+
+    if !report.is_ok() {
+        if !as_json {
+            println!("{}", render_verification_report(&report));
+        }
+        return Err(AppError::verification_failed(
+            "OpenWeight model SHA-256, membership, or header verification failed",
+        )
+        .with_hint("Re-download corrupted pieces with `modeltorrent get <source> --verify`.")
+        .with_details(serde_json::to_value(&report)?)
+        .into());
+    }
+
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("{}", render_verification_report(&report));
-    }
-    if !report.is_ok() {
-        return Err(AppError::verification_failed(
-            "OpenWeight model SHA-256 or header verification failed",
-        )
-        .with_hint("Re-download corrupted pieces with `modeltorrent get <source> --verify`.")
-        .into());
     }
     Ok(())
 }
@@ -1071,10 +1228,10 @@ fn cmd_list(cfg: &AppConfig, args: ListArgs, as_json: bool) -> Result<()> {
     if as_json {
         println!(
             "{}",
-            serde_json::json!({
+            serde_json::to_string_pretty(&serde_json::json!({
                 "download_dir": dir,
                 "models": items,
-            })
+            }))?
         );
     } else {
         println!("Local OpenWeight models directory: {}", dir.display());
@@ -1107,11 +1264,11 @@ async fn cmd_catalog(
             if as_json {
                 println!(
                     "{}",
-                    serde_json::json!({
+                    serde_json::to_string_pretty(&serde_json::json!({
                         "total_models": catalog.all().len(),
                         "local_catalog": cfg.local_catalog_path(),
                         "sources": cfg.catalog_sources,
-                    })
+                    }))?
                 );
             } else {
                 println!("Indexed OpenWeight models : {}", catalog.all().len());
@@ -1138,7 +1295,10 @@ async fn cmd_catalog(
                 }
             }
             if as_json {
-                println!("{}", serde_json::json!({ "added": source }));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "added": source }))?
+                );
             } else {
                 println!("Added OpenWeight catalog source: {source}");
             }
@@ -1153,7 +1313,10 @@ async fn cmd_catalog(
                 }
             }
             if as_json {
-                println!("{}", serde_json::json!({ "removed": source }));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "removed": source }))?
+                );
             } else {
                 println!("Removed OpenWeight catalog source: {source}");
             }
@@ -1171,7 +1334,10 @@ async fn cmd_catalog(
                 if as_json {
                     println!(
                         "{}",
-                        serde_json::json!({ "exported": dest, "count": feed.models.len() })
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "exported": dest,
+                            "count": feed.models.len()
+                        }))?
                     );
                 } else {
                     println!(
@@ -1208,17 +1374,33 @@ async fn cmd_doctor(cfg: &AppConfig, cfg_path: Option<&Path>, as_json: bool) -> 
         "tcp_bind_ok": tcp_bind_ok,
     });
 
+    if !tcp_bind_ok {
+        if !as_json {
+            println!("ModelTorrent Doctor (v{}) — FAILED", env!("CARGO_PKG_VERSION"));
+            println!("  TCP Socket Bind : FAILED");
+        }
+        return Err(
+            AppError::new(ExitCode::General, "ModelTorrent doctor checks failed")
+                .with_details(report)
+                .into(),
+        );
+    }
+
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("ModelTorrent Doctor (v{})", env!("CARGO_PKG_VERSION"));
-        println!("  Platform           : {}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        println!(
+            "  Platform           : {}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
         println!("  Config Path        : {}", config_file.display());
         println!("  Download Dir       : {}", cfg.download_dir.display());
         println!("  State Dir          : {}", cfg.state_dir.display());
         println!("  OpenWeight Models  : {} indexed", catalog.all().len());
         println!("  Default Trackers   : {}", cfg.trackers.len());
-        println!("  TCP Socket Bind    : {}", if tcp_bind_ok { "OK" } else { "FAILED" });
+        println!("  TCP Socket Bind    : OK");
     }
     Ok(())
 }
@@ -1228,10 +1410,10 @@ fn cmd_guide(as_json: bool) -> Result<()> {
         let schema = build_schema();
         println!(
             "{}",
-            serde_json::json!({
+            serde_json::to_string_pretty(&serde_json::json!({
                 "guide": render_guide_text(),
                 "schema": schema,
-            })
+            }))?
         );
     } else {
         print!("{}", render_guide_text());

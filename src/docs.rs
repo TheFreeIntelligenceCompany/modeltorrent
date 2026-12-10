@@ -43,8 +43,9 @@ pub fn build_schema() -> CliSchema {
             ExitCodeSpec { code: 0, name: "ok", meaning: "Command completed successfully." },
             ExitCodeSpec { code: 1, name: "runtime_error", meaning: "Network, BitTorrent session, or filesystem error." },
             ExitCodeSpec { code: 2, name: "usage_error", meaning: "Invalid CLI arguments, rate limit, regex, or piece size." },
-            ExitCodeSpec { code: 3, name: "verification_failed", meaning: "SHA-256 mismatch, missing file, or invalid GGUF/SafeTensors header." },
+            ExitCodeSpec { code: 3, name: "verification_failed", meaning: "SHA-256 mismatch, missing/extra file, or invalid GGUF/SafeTensors header." },
             ExitCodeSpec { code: 4, name: "not_found", meaning: "Catalog model ID, .torrent file, or target path does not exist." },
+            ExitCodeSpec { code: 130, name: "interrupted", meaning: "Transfer interrupted by SIGINT/Ctrl-C before completion." },
         ],
         commands: vec![
             CommandSpec {
@@ -69,7 +70,7 @@ pub fn build_schema() -> CliSchema {
                 summary: "Download an OpenWeight model by catalog ID, magnet URI, or .torrent path/URL.",
                 mutates_disk: true,
                 network: true,
-                example: "modeltorrent get ./model.torrent --output ./models --only 'Q4_K_M' --verify --peer 10.0.0.5:6881",
+                example: "modeltorrent get ./model.torrent --output ./models --verify --peer 10.0.0.5:6881",
             },
             CommandSpec {
                 name: "publish",
@@ -152,8 +153,11 @@ pub fn render_guide_text() -> String {
    # Preview files before downloading (--dry-run)
    modeltorrent get ./model.torrent --dry-run
 
-   # Download only Q4_K_M weights, verify SHA-256 + GGUF header, then seed to ratio 2.0
-   modeltorrent get ./model.torrent --output ./models --only "Q4_K_M" --verify --ratio 2.0
+   # Download full OpenWeight model, verify SHA-256 + GGUF header, then seed to ratio 2.0
+   modeltorrent get ./model.torrent --output ./models --verify --ratio 2.0
+
+   # Or selectively download only one quantization (without full-directory --verify)
+   modeltorrent get ./model.torrent --output ./models --only "Q4_K_M"
 
    # Direct peer-to-peer transfer (LAN / private cluster / multi-node sandbox)
    modeltorrent get ./model.torrent --peer 10.0.0.2:6881 --no-dht --no-trackers --verify
@@ -163,19 +167,21 @@ pub fn render_guide_text() -> String {
    modeltorrent publish ./my-openweight-model --license "Apache-2.0" --seed --ready-file /tmp/seed.json
 
 4. AGENT & AUTOMATION TIPS
-   - Pass `--json` to any command for deterministic JSON output (and JSON errors).
-   - Pass `--ndjson` to `get` or `seed` for newline-delimited live progress events.
+   - Pass `--json` to any command for a single deterministic JSON document (including errors).
+   - Pass `--ndjson` (mutually exclusive with `--json`) to `get` or `seed` for typed one-line
+     events: `ready`, `progress`, `complete`, `error`.
    - Pass `--ready-file <path>` to `publish --seed` or `seed` to atomically write
-     `{"infohash", "magnet_uri", "listen_port", "torrent_path"}` once the listener is bound.
+     `{"infohash", "magnet_uri", "listen_port", "torrent_path"}` once the seed is LIVE.
    - Progress bars and ANSI colors auto-disable when stdout is piped (not a TTY).
    - Run `modeltorrent schema` for the full machine-readable command contract.
 
 5. EXIT CODES
-   0  ok                   Command succeeded
-   1  runtime_error        Network, session, or I/O error
-   2  usage_error          Invalid flags, rate, regex, or piece size
-   3  verification_failed  SHA-256 mismatch or corrupt GGUF/SafeTensors header
-   4  not_found            Model ID, .torrent, or path not found
+   0    ok                   Command succeeded
+   1    runtime_error        Network, session, or I/O error
+   2    usage_error          Invalid flags, rate, regex, or piece size
+   3    verification_failed  SHA-256 mismatch, extra/missing files, or corrupt header
+   4    not_found            Model ID, .torrent, or path not found
+   130  interrupted          Transfer interrupted before completion (Ctrl-C)
 "#
     .to_string()
 }

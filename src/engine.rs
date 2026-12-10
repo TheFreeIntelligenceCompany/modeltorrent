@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use librqbit::limits::LimitsConfig;
@@ -174,6 +175,34 @@ impl ModelTorrentEngine {
     /// Gracefully stop the BitTorrent session and flush persistence state.
     pub async fn stop(self) {
         self.session.stop().await;
+    }
+
+    /// Wait until a managed torrent finishes initializing and enters the `live` state
+    /// (and optionally `finished == true` for seeders) before announcing readiness.
+    pub async fn wait_until_live(
+        handle: &ManagedTorrent,
+        require_finished: bool,
+        timeout: Duration,
+    ) -> Result<TransferSnapshot> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let snap = snapshot_stats(handle);
+            if let Some(err) = snap.error {
+                anyhow::bail!("torrent failed while initializing: {err}");
+            }
+            if snap.state == "live" && (!require_finished || snap.finished) {
+                return Ok(snap);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "timed out waiting for torrent to become live (state={}, progress={}/{})",
+                    snap.state,
+                    snap.progress_bytes,
+                    snap.total_bytes
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Create a `.torrent` for a local OpenWeight model file/directory and optionally begin seeding.

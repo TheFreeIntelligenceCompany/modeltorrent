@@ -150,6 +150,12 @@ pub fn render_verification_report(report: &VerificationReport) -> String {
             out.push_str(&format!("    - {f}\n"));
         }
     }
+    if !report.unexpected_files.is_empty() {
+        out.push_str("  Unexpected extra files:\n");
+        for f in &report.unexpected_files {
+            out.push_str(&format!("    - {f}\n"));
+        }
+    }
     out
 }
 

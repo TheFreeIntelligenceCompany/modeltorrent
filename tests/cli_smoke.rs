@@ -23,19 +23,27 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         .success()
         .stdout(predicate::str::contains("DISCOVER OPENWEIGHT MODELS"));
 
-    Command::cargo_bin("modeltorrent")
+    let schema_out = Command::cargo_bin("modeltorrent")
         .unwrap()
         .args(["--config", cfg_path.to_str().unwrap(), "schema"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"verification_failed\""));
+        .get_output()
+        .stdout
+        .clone();
+    let schema_json: serde_json::Value = serde_json::from_slice(&schema_out).unwrap();
+    assert_eq!(schema_json["name"], "modeltorrent");
 
-    Command::cargo_bin("modeltorrent")
+    let doc_out = Command::cargo_bin("modeltorrent")
         .unwrap()
         .args(["--config", cfg_path.to_str().unwrap(), "doctor", "--json"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"tcp_bind_ok\": true"));
+        .get_output()
+        .stdout
+        .clone();
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out).unwrap();
+    assert_eq!(doc_json["tcp_bind_ok"], true);
 
     // 2. Search built-in OpenWeight catalog
     Command::cargo_bin("modeltorrent")
@@ -52,15 +60,17 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         .success()
         .stdout(predicate::str::contains("qwen2.5-coder-32b-instruct-q4_k_m"));
 
-    // 3. Dry-run publish (writes nothing)
+    // 3. Dry-run publish (fast, writes nothing, single valid JSON doc)
     let torrent_out = tmp.path().join("tiny-openweight.torrent");
-    Command::cargo_bin("modeltorrent")
+    let dry_out = Command::cargo_bin("modeltorrent")
         .unwrap()
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
             "publish",
             model_dir.to_str().unwrap(),
+            "--license",
+            "Apache-2.0",
             "--output",
             torrent_out.to_str().unwrap(),
             "--dry-run",
@@ -68,7 +78,11 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"dry_run\": true"));
+        .get_output()
+        .stdout
+        .clone();
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
     assert!(!torrent_out.exists());
 
     // 4. Real publish (creates modeltorrent.json + .torrent)
@@ -118,13 +132,13 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         .success()
         .stdout(predicate::str::contains("Verification [PASS]"));
 
-    // 7. Tampering triggers deterministic exit code 3 (verification_failed) + JSON error
+    // 7. Tampering triggers exit code 3 + ONE SINGLE valid JSON document with embedded report details
     std::fs::write(
         model_dir.join("tiny-Q4_K_M.gguf"),
         b"GGUF\x03\x00\x00\x00TAMPERED-openweight-weights",
     )
     .unwrap();
-    Command::cargo_bin("modeltorrent")
+    let fail_out = Command::cargo_bin("modeltorrent")
         .unwrap()
         .args([
             "--config",
@@ -135,10 +149,17 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         ])
         .assert()
         .code(3)
-        .stdout(predicate::str::contains("\"code\": \"verification_failed\""));
+        .get_output()
+        .stdout
+        .clone();
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_out)
+        .expect("failed verify --json must emit exactly one valid JSON document");
+    assert_eq!(fail_json["error"]["code"], "verification_failed");
+    assert_eq!(fail_json["error"]["exit_code"], 3);
+    assert!(fail_json["error"]["details"]["mismatched_files"].is_array());
 
-    // 8. Missing model ID triggers deterministic exit code 4 (not_found)
-    Command::cargo_bin("modeltorrent")
+    // 8. Missing model ID triggers exit code 4 (not_found) + valid single JSON doc
+    let nf_out = Command::cargo_bin("modeltorrent")
         .unwrap()
         .args([
             "--config",
@@ -149,5 +170,50 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         ])
         .assert()
         .code(4)
-        .stdout(predicate::str::contains("\"code\": \"not_found\""));
+        .get_output()
+        .stdout
+        .clone();
+    let nf_json: serde_json::Value = serde_json::from_slice(&nf_out).unwrap();
+    assert_eq!(nf_json["error"]["code"], "not_found");
+
+    // 9. Clap usage error with --json emits valid single JSON doc + exit code 2
+    let usage_out = Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args(["--json", "get", "a.torrent", "--ndjson"])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let usage_json: serde_json::Value = serde_json::from_slice(&usage_out).unwrap();
+    assert_eq!(usage_json["error"]["code"], "usage_error");
+
+    // 10. Combining --only and --verify fails fast with usage error (exit 2)
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "get",
+            torrent_out.to_str().unwrap(),
+            "--only",
+            "Q4_K_M",
+            "--verify",
+        ])
+        .assert()
+        .code(2);
+
+    // 11. Metadata-only built-in catalog entry fails fast with exit 4 (no hanging on fake magnet)
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "get",
+            "qwen2.5-coder-32b-instruct-q4_k_m",
+        ])
+        .assert()
+        .code(4);
 }

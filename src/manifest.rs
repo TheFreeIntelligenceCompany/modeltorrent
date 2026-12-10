@@ -1,14 +1,20 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+use crate::error::AppError;
+
 /// Standard filename for ModelTorrent OpenWeight manifests stored inside a model directory.
 pub const MANIFEST_FILENAME: &str = "modeltorrent.json";
+
+/// Currently supported manifest schema version.
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
 /// Recognized OpenWeight model serialization format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,7 +23,6 @@ pub enum ModelFormat {
     Gguf,
     Safetensors,
     Onnx,
-    PyTorch,
     Mixed,
     Unknown,
 }
@@ -28,7 +33,6 @@ impl std::fmt::Display for ModelFormat {
             ModelFormat::Gguf => write!(f, "gguf"),
             ModelFormat::Safetensors => write!(f, "safetensors"),
             ModelFormat::Onnx => write!(f, "onnx"),
-            ModelFormat::PyTorch => write!(f, "pytorch"),
             ModelFormat::Mixed => write!(f, "mixed"),
             ModelFormat::Unknown => write!(f, "unknown"),
         }
@@ -42,7 +46,7 @@ pub struct ManifestFile {
     pub path: String,
     /// Exact file size in bytes.
     pub size_bytes: u64,
-    /// Hex-encoded SHA-256 digest.
+    /// Lowercase hex-encoded SHA-256 digest (64 hex characters).
     pub sha256: String,
     /// Whether the file passed format header sanity checks (e.g., GGUF magic bytes or SafeTensors header).
     pub header_valid: Option<bool>,
@@ -60,6 +64,18 @@ pub struct OpenWeightManifest {
     pub parameters: Option<String>,
     pub total_bytes: u64,
     pub files: Vec<ManifestFile>,
+}
+
+/// Fast non-hashing plan used by `publish --dry-run` so multi-GB weights aren't hashed twice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishPlan {
+    pub name: String,
+    pub format: ModelFormat,
+    pub quantization: Option<String>,
+    pub license: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub recommended_piece_length: u32,
 }
 
 /// Metadata overrides supplied by the publisher when generating a manifest.
@@ -81,20 +97,23 @@ pub struct VerificationReport {
     pub missing_files: Vec<String>,
     pub mismatched_files: Vec<String>,
     pub invalid_headers: Vec<String>,
+    pub unexpected_files: Vec<String>,
 }
 
 impl VerificationReport {
     pub fn is_ok(&self) -> bool {
-        self.missing_files.is_empty()
+        self.total_files > 0
+            && self.verified_files == self.total_files
+            && self.missing_files.is_empty()
             && self.mismatched_files.is_empty()
             && self.invalid_headers.is_empty()
+            && self.unexpected_files.is_empty()
     }
 }
 
 /// Compute hex-encoded SHA-256 digest of a file using streaming 1 MiB buffered reads.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let file = open_regular_no_symlink(path)?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
@@ -108,6 +127,47 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Open a regular file rejecting symlinks (uses `O_NOFOLLOW` on Unix).
+fn open_regular_no_symlink(path: &Path) -> Result<File> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to follow symlink: {}", path.display());
+    }
+    if !meta.file_type().is_file() {
+        anyhow::bail!("expected regular file: {}", path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW = 0x20000 on Linux x86_64/arm64, 0x0100 on macOS; use nix/std safely via symlink check + open
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))
+        ))]
+        opts.custom_flags(O_NOFOLLOW);
+
+        let file = opts
+            .open(path)
+            .with_context(|| format!("failed to open {} without following symlinks", path.display()))?;
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    {
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))
+    }
+}
+
 /// Validate magic headers of known OpenWeight model formats (GGUF and SafeTensors).
 /// Returns `Some(true)` if valid, `Some(false)` if corrupted/invalid, or `None` for non-weight files.
 pub fn check_weight_header(path: &Path) -> Result<Option<bool>> {
@@ -118,22 +178,20 @@ pub fn check_weight_header(path: &Path) -> Result<Option<bool>> {
 
     match ext.as_deref() {
         Some("gguf") => {
-            let mut file = File::open(path)?;
+            let mut file = open_regular_no_symlink(path)?;
             let mut magic = [0u8; 4];
             if file.read_exact(&mut magic).is_err() {
                 return Ok(Some(false));
             }
-            // GGUF files always begin with ASCII "GGUF".
             Ok(Some(&magic == b"GGUF"))
         }
         Some("safetensors") => {
-            let mut file = File::open(path)?;
+            let mut file = open_regular_no_symlink(path)?;
             let mut len_bytes = [0u8; 8];
             if file.read_exact(&mut len_bytes).is_err() {
                 return Ok(Some(false));
             }
             let header_len = u64::from_le_bytes(len_bytes);
-            // SafeTensors JSON header must be non-zero and reasonably bounded (< 100 MiB).
             if header_len == 0 || header_len > 100 * 1024 * 1024 {
                 return Ok(Some(false));
             }
@@ -155,7 +213,6 @@ pub fn detect_format(paths: &[String]) -> ModelFormat {
     let mut has_gguf = false;
     let mut has_safetensors = false;
     let mut has_onnx = false;
-    let mut has_pytorch = false;
 
     for p in paths {
         let lower = p.to_ascii_lowercase();
@@ -165,12 +222,10 @@ pub fn detect_format(paths: &[String]) -> ModelFormat {
             has_safetensors = true;
         } else if lower.ends_with(".onnx") {
             has_onnx = true;
-        } else if lower.ends_with(".bin") || lower.ends_with(".pt") || lower.ends_with(".pth") {
-            has_pytorch = true;
         }
     }
 
-    let count = [has_gguf, has_safetensors, has_onnx, has_pytorch]
+    let count = [has_gguf, has_safetensors, has_onnx]
         .into_iter()
         .filter(|b| *b)
         .count();
@@ -183,8 +238,6 @@ pub fn detect_format(paths: &[String]) -> ModelFormat {
         ModelFormat::Safetensors
     } else if has_onnx {
         ModelFormat::Onnx
-    } else if has_pytorch {
-        ModelFormat::PyTorch
     } else {
         ModelFormat::Unknown
     }
@@ -208,32 +261,45 @@ pub fn detect_quantization(paths: &[String]) -> Option<String> {
     None
 }
 
-/// Build an OpenWeightManifest by scanning a model file or directory and hashing every file.
-pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWeightManifest> {
+/// Collect relative UTF-8 file paths under `root`, rejecting symlinks and non-UTF-8 names.
+fn collect_model_files(root: &Path) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("path does not exist: {}", root.display()))?;
 
     let mut file_entries: Vec<(String, PathBuf)> = Vec::new();
     if canonical_root.is_file() {
+        let meta = std::fs::symlink_metadata(root)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to package symlink target: {}", root.display());
+        }
         let name = canonical_root
             .file_name()
             .and_then(|n| n.to_str())
-            .context("invalid file name")?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "non-UTF-8 filename is not supported in OpenWeight manifests: {}",
+                    canonical_root.display()
+                )
+            })?
             .to_string();
         file_entries.push((name, canonical_root.clone()));
     } else {
         for entry in WalkDir::new(&canonical_root).follow_links(false) {
             let entry = entry?;
+            if entry.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to package symlink inside model directory: {}",
+                    entry.path().display()
+                );
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
             let rel = entry.path().strip_prefix(&canonical_root)?;
-            // Skip any existing manifest file so it does not hash itself.
             if rel == Path::new(MANIFEST_FILENAME) {
                 continue;
             }
-            // Skip hidden OS metadata files such as .DS_Store.
             if entry
                 .file_name()
                 .to_str()
@@ -242,12 +308,22 @@ pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWe
             {
                 continue;
             }
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            file_entries.push((rel_str, entry.path().to_path_buf()));
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(os) => {
+                        let s = os.to_str().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "non-UTF-8 path component is not supported in OpenWeight manifests: {}",
+                                entry.path().display()
+                            )
+                        })?;
+                        parts.push(s);
+                    }
+                    _ => anyhow::bail!("unexpected path component in {}", rel.display()),
+                }
+            }
+            file_entries.push((parts.join("/"), entry.path().to_path_buf()));
         }
     }
 
@@ -259,7 +335,54 @@ pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWe
     }
 
     file_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((canonical_root, file_entries))
+}
 
+/// Fast non-hashing plan for `publish --dry-run`.
+pub fn plan_publish(root: &Path, opts: &ManifestBuildOptions) -> Result<PublishPlan> {
+    let (canonical_root, file_entries) = collect_model_files(root)?;
+    let rel_paths: Vec<String> = file_entries.iter().map(|(r, _)| r.clone()).collect();
+    let format = detect_format(&rel_paths);
+    let quantization = opts
+        .quantization
+        .clone()
+        .or_else(|| detect_quantization(&rel_paths));
+
+    let mut total_bytes = 0u64;
+    for (_, full_path) in &file_entries {
+        total_bytes = total_bytes.saturating_add(std::fs::metadata(full_path)?.len());
+    }
+
+    let default_name = canonical_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("openweight-model")
+        .to_string();
+
+    Ok(PublishPlan {
+        name: opts.name.clone().unwrap_or(default_name),
+        format,
+        quantization,
+        license: opts.license.clone().unwrap_or_default(),
+        file_count: file_entries.len(),
+        total_bytes,
+        recommended_piece_length: crate::config::recommended_piece_length(total_bytes),
+    })
+}
+
+/// Build an OpenWeightManifest by scanning a model file or directory and hashing every file.
+pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWeightManifest> {
+    let license = opts
+        .license
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::usage("OpenWeight license must be explicitly provided via --license")
+        })?
+        .to_string();
+
+    let (canonical_root, file_entries) = collect_model_files(root)?;
     let rel_paths: Vec<String> = file_entries.iter().map(|(r, _)| r.clone()).collect();
     let format = detect_format(&rel_paths);
     let quantization = opts
@@ -271,7 +394,7 @@ pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWe
     let mut total_bytes = 0u64;
 
     for (rel, full_path) in file_entries {
-        let meta = std::fs::metadata(&full_path)?;
+        let meta = std::fs::symlink_metadata(&full_path)?;
         let size_bytes = meta.len();
         total_bytes = total_bytes.saturating_add(size_bytes);
         let sha256 = sha256_file(&full_path)?;
@@ -291,13 +414,10 @@ pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWe
         .to_string();
 
     Ok(OpenWeightManifest {
-        schema_version: 1,
+        schema_version: SUPPORTED_SCHEMA_VERSION,
         name: opts.name.clone().unwrap_or(default_name),
         family: opts.family.clone(),
-        license: opts
-            .license
-            .clone()
-            .unwrap_or_else(|| "Apache-2.0".to_string()),
+        license,
         format,
         quantization,
         parameters: opts.parameters.clone(),
@@ -306,7 +426,7 @@ pub fn build_manifest(root: &Path, opts: &ManifestBuildOptions) -> Result<OpenWe
     })
 }
 
-/// Write `modeltorrent.json` into a directory (or `<file>.modeltorrent.json` for a single file).
+/// Write `modeltorrent.json` atomically into a directory (or `<file>.modeltorrent.json` for a single file).
 pub fn write_manifest(root: &Path, manifest: &OpenWeightManifest) -> Result<PathBuf> {
     let dest = if root.is_dir() {
         root.join(MANIFEST_FILENAME)
@@ -316,8 +436,11 @@ pub fn write_manifest(root: &Path, manifest: &OpenWeightManifest) -> Result<Path
         PathBuf::from(os)
     };
     let json = serde_json::to_string_pretty(manifest)?;
-    std::fs::write(&dest, json)
-        .with_context(|| format!("failed to write manifest to {}", dest.display()))?;
+    let tmp = dest.with_extension("json.tmp");
+    std::fs::write(&tmp, json)
+        .with_context(|| format!("failed to write temporary manifest {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest)
+        .with_context(|| format!("failed to move manifest to {}", dest.display()))?;
     Ok(dest)
 }
 
@@ -353,26 +476,101 @@ pub fn load_manifest(path: &Path) -> Result<(PathBuf, OpenWeightManifest)> {
     Ok((base_dir, manifest))
 }
 
-/// Verify every file listed in an OpenWeightManifest against disk contents and weight headers.
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_safe_relative_manifest_path(p: &str) -> bool {
+    if p.is_empty() || p.contains('\\') || p.starts_with('/') {
+        return false;
+    }
+    let path = Path::new(p);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for c in path.components() {
+        match c {
+            Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+/// Verify no path component between `base_dir` and `rel` is a symlink.
+fn verify_no_symlink_components(base_dir: &Path, rel: &str) -> Result<()> {
+    let mut current = base_dir.to_path_buf();
+    for part in rel.split('/') {
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current)
+            .with_context(|| format!("failed to stat {}", current.display()))?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("symlink encountered at {}", current.display());
+        }
+    }
+    Ok(())
+}
+
+/// Strictly verify every file listed in an OpenWeightManifest against disk contents,
+/// rejecting empty/duplicate manifests, unsupported schema versions, symlinks,
+/// unexpected extra files, size/hash mismatches, and invalid GGUF/SafeTensors headers.
 pub fn verify_directory(path: &Path) -> Result<VerificationReport> {
     let (base_dir, manifest) = load_manifest(path)?;
+
+    if manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(AppError::verification_failed(format!(
+            "unsupported manifest schema_version {} (expected {})",
+            manifest.schema_version, SUPPORTED_SCHEMA_VERSION
+        ))
+        .into());
+    }
+
+    if manifest.files.is_empty() {
+        return Err(AppError::verification_failed(
+            "manifest contains zero files; refusing to treat empty manifest as valid",
+        )
+        .into());
+    }
+
     let mut verified_files = 0usize;
     let mut missing_files = Vec::new();
     let mut mismatched_files = Vec::new();
     let mut invalid_headers = Vec::new();
+    let mut unexpected_files = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut declared_sum: u64 = 0;
 
     for entry in &manifest.files {
-        // Prevent path traversal from untrusted manifests.
-        if entry.path.contains("..") || Path::new(&entry.path).is_absolute() {
+        if !is_safe_relative_manifest_path(&entry.path) {
             mismatched_files.push(format!("{} (unsafe path)", entry.path));
             continue;
         }
+        if !seen_paths.insert(entry.path.clone()) {
+            mismatched_files.push(format!("{} (duplicate manifest entry)", entry.path));
+            continue;
+        }
+        if !is_valid_sha256_hex(&entry.sha256) {
+            mismatched_files.push(format!("{} (invalid sha256 hex)", entry.path));
+            continue;
+        }
+        declared_sum = declared_sum.saturating_add(entry.size_bytes);
+
         let full = base_dir.join(&entry.path);
-        if !full.exists() {
+        if !full.exists() && std::fs::symlink_metadata(&full).is_err() {
             missing_files.push(entry.path.clone());
             continue;
         }
-        let actual_size = std::fs::metadata(&full)?.len();
+        if let Err(e) = verify_no_symlink_components(&base_dir, &entry.path) {
+            mismatched_files.push(format!("{} ({e})", entry.path));
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&full)?;
+        if !meta.file_type().is_file() {
+            mismatched_files.push(format!("{} (not a regular file)", entry.path));
+            continue;
+        }
+        let actual_size = meta.len();
         if actual_size != entry.size_bytes {
             mismatched_files.push(format!(
                 "{} (size {} != expected {})",
@@ -392,6 +590,47 @@ pub fn verify_directory(path: &Path) -> Result<VerificationReport> {
         verified_files += 1;
     }
 
+    if declared_sum != manifest.total_bytes {
+        mismatched_files.push(format!(
+            "manifest total_bytes {} != sum of file sizes {}",
+            manifest.total_bytes, declared_sum
+        ));
+    }
+
+    // When verifying a model directory, flag any unexpected extra files not listed in the manifest.
+    if base_dir.is_dir() && path.is_dir() {
+        for entry in WalkDir::new(&base_dir).follow_links(false) {
+            let entry = entry?;
+            if entry.path() == base_dir {
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            let rel = entry.path().strip_prefix(&base_dir)?;
+            if rel == Path::new(MANIFEST_FILENAME) {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .map(|s| s == ".DS_Store")
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !seen_paths.contains(&rel_str) {
+                unexpected_files.push(rel_str);
+            }
+        }
+        unexpected_files.sort();
+    }
+
     Ok(VerificationReport {
         model_name: manifest.name,
         total_files: manifest.files.len(),
@@ -399,6 +638,7 @@ pub fn verify_directory(path: &Path) -> Result<VerificationReport> {
         missing_files,
         mismatched_files,
         invalid_headers,
+        unexpected_files,
     })
 }
 
@@ -408,7 +648,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn manifest_build_and_verify_detects_tampering() {
+    fn manifest_build_and_verify_detects_tampering_and_extra_files() {
         let dir = tempdir().unwrap();
         let gguf_path = dir.path().join("demo-7b-Q4_K_M.gguf");
         std::fs::write(&gguf_path, b"GGUF\x03\x00\x00\x00synthetic-openweight-payload").unwrap();
@@ -441,11 +681,58 @@ mod tests {
         assert!(report.is_ok());
         assert_eq!(report.verified_files, 2);
 
+        // Extra unexpected file fails strict verification.
+        std::fs::write(dir.path().join("unexpected.txt"), b"extra").unwrap();
+        let extra_rep = verify_directory(dir.path()).unwrap();
+        assert!(!extra_rep.is_ok());
+        assert_eq!(extra_rep.unexpected_files, vec!["unexpected.txt"]);
+        std::fs::remove_file(dir.path().join("unexpected.txt")).unwrap();
+
         // Tamper with the weight file and verify failure is caught.
         std::fs::write(&gguf_path, b"GGUF\x03\x00\x00\x00CORRUPTED-openweight-payload").unwrap();
         let tampered = verify_directory(dir.path()).unwrap();
         assert!(!tampered.is_ok());
         assert_eq!(tampered.mismatched_files.len(), 1);
+    }
+
+    #[test]
+    fn empty_and_bad_total_bytes_manifests_are_rejected() {
+        let dir = tempdir().unwrap();
+        let empty = OpenWeightManifest {
+            schema_version: 1,
+            name: "empty".into(),
+            family: None,
+            license: "Apache-2.0".into(),
+            format: ModelFormat::Gguf,
+            quantization: None,
+            parameters: None,
+            total_bytes: 0,
+            files: vec![],
+        };
+        write_manifest(dir.path(), &empty).unwrap();
+        assert!(verify_directory(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_in_manifest_directory_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("outside.gguf");
+        std::fs::write(&secret, b"GGUF\x03\x00\x00\x00outside").unwrap();
+
+        let dir = tempdir().unwrap();
+        symlink(&secret, dir.path().join("linked.gguf")).unwrap();
+
+        let err = build_manifest(
+            dir.path(),
+            &ManifestBuildOptions {
+                license: Some("Apache-2.0".into()),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
     }
 
     #[test]

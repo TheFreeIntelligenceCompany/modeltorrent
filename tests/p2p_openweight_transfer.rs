@@ -9,34 +9,28 @@ use modeltorrent::manifest::{
 };
 use tempfile::tempdir;
 
-/// Full end-to-end BitTorrent peer-to-peer transfer test of a synthetic OpenWeight model:
-/// 1. Builds a multi-file OpenWeight GGUF + config.json package with a SHA-256 manifest.
-/// 2. Creates a .torrent and starts a local seeder (`ModelTorrentEngine`) on an ephemeral port.
-/// 3. Starts a second `ModelTorrentEngine` leecher connecting directly to the local seeder.
-/// 4. Downloads all pieces over real BitTorrent wire protocol and verifies SHA-256 + GGUF header!
-#[tokio::test]
-async fn end_to_end_openweight_p2p_transfer_and_verify() {
-    let seed_root = tempdir().unwrap();
-    let model_dir = seed_root.path().join("openweight-nano-1b");
+fn make_openweight_model(parent: &std::path::Path, name: &str, seed_byte: u8) -> std::path::PathBuf {
+    let model_dir = parent.join(name);
     std::fs::create_dir_all(&model_dir).unwrap();
 
-    // Synthetic GGUF weight file (~1.5 MiB) with valid GGUF magic header.
+    // Synthetic GGUF weight file (~768 KiB) with valid GGUF magic header.
     let mut gguf_payload = b"GGUF\x03\x00\x00\x00".to_vec();
-    for i in 0..(192 * 1024u32) {
-        gguf_payload.extend_from_slice(&i.to_le_bytes());
+    for i in 0..(96 * 1024u32) {
+        let val = i.wrapping_add(seed_byte as u32);
+        gguf_payload.extend_from_slice(&val.to_le_bytes());
     }
-    std::fs::write(model_dir.join("openweight-nano-1b-Q4_K_M.gguf"), &gguf_payload).unwrap();
+    std::fs::write(model_dir.join(format!("{name}-Q4_K_M.gguf")), &gguf_payload).unwrap();
+    // Shared filename `config.json` across models to verify zero directory collisions!
     std::fs::write(
         model_dir.join("config.json"),
-        r#"{"model_type":"llama","openweight":true,"license":"Apache-2.0"}"#,
+        format!(r#"{{"model":"{name}","openweight":true,"license":"Apache-2.0"}}"#),
     )
     .unwrap();
 
-    // Generate OpenWeight SHA-256 manifest inside the model directory.
     let manifest = build_manifest(
         &model_dir,
         &ManifestBuildOptions {
-            name: Some("openweight-nano-1b".into()),
+            name: Some(name.into()),
             family: Some("llama".into()),
             license: Some("Apache-2.0".into()),
             quantization: None,
@@ -45,8 +39,20 @@ async fn end_to_end_openweight_p2p_transfer_and_verify() {
     )
     .unwrap();
     write_manifest(&model_dir, &manifest).unwrap();
+    model_dir
+}
 
-    // Start Seeder on localhost ephemeral port (no DHT/trackers needed for deterministic P2P test).
+/// Full end-to-end BitTorrent peer-to-peer transfer test of TWO distinct OpenWeight models
+/// downloaded into the SAME shared parent output directory:
+/// 1. Verifies explicit `wait_until_live` readiness before leechers connect.
+/// 2. Verifies per-torrent subdirectory isolation (no `config.json` / `modeltorrent.json` collision).
+/// 3. Verifies strict SHA-256 + GGUF header + exact-membership manifest verification on BOTH models.
+#[tokio::test]
+async fn end_to_end_two_openweight_models_p2p_without_collision() {
+    let seed_root = tempdir().unwrap();
+    let model_a = make_openweight_model(seed_root.path(), "openweight-alpha-1b", 1);
+    let model_b = make_openweight_model(seed_root.path(), "openweight-beta-1b", 2);
+
     let seeder = ModelTorrentEngine::start(EngineConfig {
         output_dir: seed_root.path().to_path_buf(),
         persistence_dir: None,
@@ -65,29 +71,44 @@ async fn end_to_end_openweight_p2p_transfer_and_verify() {
         .expect("seeder should bind an ephemeral TCP port");
     let seeder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), seeder_port);
 
-    let torrent_file = seed_root.path().join("openweight-nano-1b.torrent");
-    let (created, _seed_handle) = seeder
+    let (created_a, handle_a) = seeder
         .create_and_optionally_seed(
-            &model_dir,
-            Some("openweight-nano-1b"),
+            &model_a,
+            Some("openweight-alpha-1b"),
             vec![],
             Some(64 * 1024),
-            Some(&torrent_file),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let (created_b, handle_b) = seeder
+        .create_and_optionally_seed(
+            &model_b,
+            Some("openweight-beta-1b"),
+            vec![],
+            Some(64 * 1024),
+            None,
             true,
         )
         .await
         .unwrap();
 
-    // Inspect the generated .torrent bytes to verify metainfo parsing.
-    let inspection = inspect_torrent_bytes(&created.torrent_bytes).unwrap();
-    assert_eq!(inspection.name, "openweight-nano-1b");
-    assert_eq!(inspection.infohash, created.infohash);
-    assert_eq!(inspection.files.len(), 3); // gguf + config.json + modeltorrent.json
+    ModelTorrentEngine::wait_until_live(handle_a.as_ref().unwrap(), true, Duration::from_secs(15))
+        .await
+        .unwrap();
+    ModelTorrentEngine::wait_until_live(handle_b.as_ref().unwrap(), true, Duration::from_secs(15))
+        .await
+        .unwrap();
 
-    // Start Leecher on a separate temp directory and ephemeral port.
-    let leech_root = tempdir().unwrap();
+    let inspection_a = inspect_torrent_bytes(&created_a.torrent_bytes).unwrap();
+    assert_eq!(inspection_a.name, "openweight-alpha-1b");
+    assert_eq!(inspection_a.files.len(), 3);
+
+    // Download BOTH models into the SAME shared output directory using default per-torrent isolation (`output_folder: None`).
+    let shared_download_dir = tempdir().unwrap();
     let leecher = ModelTorrentEngine::start(EngineConfig {
-        output_dir: leech_root.path().to_path_buf(),
+        output_dir: shared_download_dir.path().to_path_buf(),
         persistence_dir: None,
         disable_dht: true,
         disable_trackers: true,
@@ -99,12 +120,12 @@ async fn end_to_end_openweight_p2p_transfer_and_verify() {
     .await
     .unwrap();
 
-    let leech_handle = leecher
+    let leech_a = leecher
         .add_bytes(
-            created.torrent_bytes.clone(),
+            created_a.torrent_bytes.clone(),
             DownloadOptions {
-                output_folder: Some(leech_root.path().to_path_buf()),
-                overwrite: true,
+                output_folder: None,
+                overwrite: false,
                 disable_trackers: true,
                 initial_peers: vec![seeder_addr],
                 ..Default::default()
@@ -113,21 +134,40 @@ async fn end_to_end_openweight_p2p_transfer_and_verify() {
         .await
         .unwrap();
 
-    // Wait up to 30 seconds for the localhost BitTorrent transfer to finish.
+    let leech_b = leecher
+        .add_bytes(
+            created_b.torrent_bytes.clone(),
+            DownloadOptions {
+                output_folder: None,
+                overwrite: false,
+                disable_trackers: true,
+                initial_peers: vec![seeder_addr],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let dir_a = leech_a.output_folder().to_path_buf();
+    let dir_b = leech_b.output_folder().to_path_buf();
+    assert_ne!(
+        dir_a, dir_b,
+        "distinct multi-file OpenWeight torrents must download into separate subdirectories"
+    );
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let snap = snapshot_stats(&leech_handle);
-        if let Some(err) = snap.error {
+        let sa = snapshot_stats(&leech_a);
+        let sb = snapshot_stats(&leech_b);
+        if let Some(err) = sa.error.or(sb.error) {
             panic!("leecher error: {err}");
         }
-        if snap.finished {
+        if sa.finished && sb.finished {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for localhost OpenWeight P2P transfer (progress {}/{})",
-            snap.progress_bytes,
-            snap.total_bytes
+            "timed out waiting for localhost OpenWeight P2P transfers"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -135,14 +175,11 @@ async fn end_to_end_openweight_p2p_transfer_and_verify() {
     leecher.stop().await;
     seeder.stop().await;
 
-    // Locate downloaded model directory (librqbit may place files directly in output_dir or in a subdir).
-    let downloaded_dir = if leech_root.path().join("modeltorrent.json").exists() {
-        leech_root.path().to_path_buf()
-    } else {
-        leech_root.path().join("openweight-nano-1b")
-    };
+    let rep_a = verify_directory(&dir_a).unwrap();
+    assert!(rep_a.is_ok(), "model A verification failed: {rep_a:?}");
+    assert_eq!(rep_a.verified_files, 2);
 
-    let report = verify_directory(&downloaded_dir).unwrap();
-    assert!(report.is_ok(), "verification failed: {report:?}");
-    assert_eq!(report.verified_files, 2);
+    let rep_b = verify_directory(&dir_b).unwrap();
+    assert!(rep_b.is_ok(), "model B verification failed: {rep_b:?}");
+    assert_eq!(rep_b.verified_files, 2);
 }

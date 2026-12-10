@@ -9,6 +9,7 @@ pub enum ExitCode {
     Usage = 2,
     VerificationFailed = 3,
     NotFound = 4,
+    Interrupted = 130,
 }
 
 impl ExitCode {
@@ -23,16 +24,19 @@ impl ExitCode {
             ExitCode::Usage => "usage_error",
             ExitCode::VerificationFailed => "verification_failed",
             ExitCode::NotFound => "not_found",
+            ExitCode::Interrupted => "interrupted",
         }
     }
 }
 
-/// Structured CLI error carrying a deterministic exit code and machine-readable code string.
+/// Structured CLI error carrying a deterministic exit code, machine-readable code string,
+/// optional hint, and optional structured details (e.g., a failed `VerificationReport`).
 #[derive(Debug)]
 pub struct AppError {
     pub exit_code: ExitCode,
     pub message: String,
     pub hint: Option<String>,
+    pub details: Option<serde_json::Value>,
 }
 
 impl AppError {
@@ -41,11 +45,17 @@ impl AppError {
             exit_code,
             message: message.into(),
             hint: None,
+            details: None,
         }
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
         self
     }
 
@@ -59,6 +69,10 @@ impl AppError {
 
     pub fn verification_failed(msg: impl Into<String>) -> Self {
         Self::new(ExitCode::VerificationFailed, msg)
+    }
+
+    pub fn interrupted(msg: impl Into<String>) -> Self {
+        Self::new(ExitCode::Interrupted, msg)
     }
 }
 
@@ -77,6 +91,8 @@ struct JsonErrorBody<'a> {
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -85,27 +101,49 @@ struct JsonErrorEnvelope<'a> {
 }
 
 /// Inspect an `anyhow::Error` for a typed `AppError` (defaulting to `ExitCode::General`).
-pub fn classify_error(err: &anyhow::Error) -> (ExitCode, String, Option<String>) {
+pub fn classify_error(
+    err: &anyhow::Error,
+) -> (ExitCode, String, Option<String>, Option<serde_json::Value>) {
     if let Some(app_err) = err.downcast_ref::<AppError>() {
         return (
             app_err.exit_code,
             app_err.message.clone(),
             app_err.hint.clone(),
+            app_err.details.clone(),
         );
     }
-    (ExitCode::General, format!("{err:#}"), None)
+    (ExitCode::General, format!("{err:#}"), None, None)
 }
 
-/// Render an error cleanly for either `--json` consumers (agents/scripts) or humans.
-pub fn report_error(err: &anyhow::Error, as_json: bool) -> i32 {
-    let (exit_code, message, hint) = classify_error(err);
-    if as_json {
+/// Render an error cleanly as a SINGLE JSON document when `--json` is active,
+/// or as a one-line NDJSON error event when `--ndjson` is active, or human text otherwise.
+pub fn report_error(err: &anyhow::Error, as_json: bool, as_ndjson: bool) -> i32 {
+    let (exit_code, message, hint, details) = classify_error(err);
+    if as_ndjson {
+        let line = serde_json::json!({
+            "event": "error",
+            "code": exit_code.code_str(),
+            "exit_code": exit_code.as_i32(),
+            "message": message,
+            "hint": hint,
+            "details": details,
+        });
+        if let Ok(s) = serde_json::to_string(&line) {
+            println!("{s}");
+        }
+        eprintln!(
+            "modeltorrent: error {}: {}",
+            exit_code.code_str(),
+            message
+        );
+    } else if as_json {
         let env = JsonErrorEnvelope {
             error: JsonErrorBody {
                 code: exit_code.code_str(),
                 exit_code: exit_code.as_i32(),
                 message: &message,
                 hint: hint.as_deref(),
+                details: details.as_ref(),
             },
         };
         if let Ok(serialized) = serde_json::to_string_pretty(&env) {

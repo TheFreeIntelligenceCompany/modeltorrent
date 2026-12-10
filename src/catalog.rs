@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// Maximum remote catalog response size (10 MiB) to guard against oversized feeds.
+const MAX_CATALOG_BYTES: usize = 10 * 1024 * 1024;
+
 /// A single OpenWeight model entry in the ModelTorrent discovery catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogEntry {
-    /// Unique slug identifier (e.g., "qwen2.5-7b-instruct-q4_k_m").
+    /// Unique slug identifier (e.g., "qwen2.5-coder-32b-instruct-q4_k_m").
     pub id: String,
     /// Human-readable OpenWeight model name.
     pub name: String,
-    /// Model family (e.g., "llama", "qwen", "deepseek", "mistral", "gemma", "whisper", "flux").
+    /// Model family (e.g., "llama", "qwen", "deepseek", "mistral", "gemma", "whisper").
     pub family: String,
     /// Parameter count string (e.g., "7B", "70B", "671B-MoE").
     pub parameters: String,
@@ -23,8 +27,10 @@ pub struct CatalogEntry {
     pub license: String,
     /// Total download size in bytes.
     pub size_bytes: u64,
-    /// Magnet URI or `.torrent` URL/path.
-    pub magnet: String,
+    /// Verified magnet URI or `.torrent` URL/path. `None` indicates a metadata-only directory listing
+    /// until a verified community swarm or local publish provides a real infohash.
+    #[serde(default)]
+    pub magnet: Option<String>,
     /// Optional upstream OpenWeight source URL (e.g. Hugging Face repo).
     pub source_url: Option<String>,
     /// Short description of the OpenWeight model.
@@ -32,6 +38,58 @@ pub struct CatalogEntry {
     /// Searchable tags.
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+impl CatalogEntry {
+    /// Returns true if this catalog entry has a verified, non-placeholder magnet/torrent source.
+    pub fn is_downloadable(&self) -> bool {
+        self.magnet
+            .as_deref()
+            .map(|m| !m.trim().is_empty() && !is_placeholder_magnet(m))
+            .unwrap_or(false)
+    }
+
+    /// Validate structural integrity and OpenWeight metadata requirements.
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() {
+            anyhow::bail!("catalog entry has empty id");
+        }
+        if self.license.trim().is_empty() {
+            anyhow::bail!("catalog entry '{}' is missing an OpenWeight license", self.id);
+        }
+        let fmt = self.format.to_ascii_lowercase();
+        if !matches!(fmt.as_str(), "gguf" | "safetensors" | "onnx" | "mixed") {
+            anyhow::bail!(
+                "catalog entry '{}' has unsupported OpenWeight format '{}'",
+                self.id,
+                self.format
+            );
+        }
+        if let Some(m) = &self.magnet {
+            if is_placeholder_magnet(m) {
+                anyhow::bail!(
+                    "catalog entry '{}' contains a synthetic placeholder infohash",
+                    self.id
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Detect obviously synthetic placeholder infohashes (e.g., 40 identical hex digits).
+pub fn is_placeholder_magnet(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("magnet:?xt=urn:btih:") {
+        let hash = rest.split('&').next().unwrap_or("");
+        if hash.len() == 40 {
+            let first = hash.as_bytes()[0];
+            if hash.bytes().all(|b| b == first) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Filter parameters for searching the OpenWeight catalog.
@@ -53,25 +111,30 @@ pub struct CatalogFeed {
     pub models: Vec<CatalogEntry>,
 }
 
-/// In-memory merged OpenWeight model catalog (built-in + local published + community feeds).
+/// In-memory merged OpenWeight model catalog (built-in directory + local published + community feeds).
 #[derive(Debug, Clone, Default)]
 pub struct ModelCatalog {
     entries: Vec<CatalogEntry>,
 }
 
 impl ModelCatalog {
-    /// Create a catalog pre-populated with curated OpenWeight model definitions.
+    /// Create a catalog pre-populated with curated OpenWeight model directory metadata.
     ///
-    /// Note: Community swarms can be added or overridden via `modeltorrent catalog add` or
-    /// `modeltorrent publish --register`.
+    /// Built-in entries carry verified upstream OpenWeight metadata (`magnet: None`) so `search`
+    /// and `info` work out of the box without fake infohashes; real swarms are supplied via
+    /// community feeds (`modeltorrent catalog add`) or local `modeltorrent publish --register`.
     pub fn builtin() -> Self {
         Self {
             entries: builtin_openweight_entries(),
         }
     }
 
-    /// Merge additional entries into the catalog, overriding entries with the same `id`.
-    pub fn merge(&mut self, incoming: Vec<CatalogEntry>) {
+    /// Validate and merge additional entries into the catalog, overriding entries with the same `id`.
+    pub fn merge(&mut self, incoming: Vec<CatalogEntry>) -> Result<()> {
+        for entry in &incoming {
+            entry.validate()?;
+        }
+
         let mut by_id: HashMap<String, usize> = self
             .entries
             .iter()
@@ -87,6 +150,7 @@ impl ModelCatalog {
                 self.entries.push(entry);
             }
         }
+        Ok(())
     }
 
     /// Load a local JSON catalog file (either `CatalogFeed` or `Vec<CatalogEntry>`).
@@ -99,28 +163,50 @@ impl ModelCatalog {
         let entries = parse_catalog_json(&raw)
             .with_context(|| format!("failed to parse catalog JSON {}", path.display()))?;
         let count = entries.len();
-        self.merge(entries);
+        self.merge(entries)?;
         Ok(count)
     }
 
-    /// Fetch and merge a remote HTTPS OpenWeight catalog feed.
+    /// Fetch and merge a remote HTTPS OpenWeight catalog feed with strict timeout & size bounds.
     pub async fn load_url(&mut self, url: &str) -> Result<usize> {
         let client = reqwest::Client::builder()
             .user_agent("modeltorrent/0.1")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
             .build()?;
-        let body = client
+
+        let mut resp = client
             .get(url)
             .send()
             .await
             .with_context(|| format!("failed to fetch catalog from {url}"))?
             .error_for_status()
-            .with_context(|| format!("HTTP error fetching catalog from {url}"))?
-            .text()
-            .await?;
+            .with_context(|| format!("HTTP error fetching catalog from {url}"))?;
+
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_CATALOG_BYTES {
+                anyhow::bail!(
+                    "remote catalog at {url} exceeds maximum allowed size of {MAX_CATALOG_BYTES} bytes"
+                );
+            }
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+                anyhow::bail!(
+                    "remote catalog at {url} exceeded maximum allowed size of {MAX_CATALOG_BYTES} bytes"
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        let body = String::from_utf8(buf)
+            .with_context(|| format!("remote catalog at {url} is not valid UTF-8"))?;
         let entries = parse_catalog_json(&body)
             .with_context(|| format!("invalid catalog JSON from {url}"))?;
         let count = entries.len();
-        self.merge(entries);
+        self.merge(entries)?;
         Ok(count)
     }
 
@@ -129,7 +215,11 @@ impl ModelCatalog {
         if source.starts_with("http://") || source.starts_with("https://") {
             self.load_url(source).await
         } else {
-            self.load_file(Path::new(source))
+            let p = Path::new(source);
+            if !p.exists() {
+                anyhow::bail!("catalog file not found: {source}");
+            }
+            self.load_file(p)
         }
     }
 
@@ -238,11 +328,16 @@ impl ModelCatalog {
     }
 }
 
-/// Append or update a single entry in the user's local catalog JSON file.
+/// Atomically append or update a single entry in the user's local catalog JSON file.
+/// Propagates parse errors instead of overwriting a corrupted local catalog.
 pub fn upsert_local_entry(path: &Path, entry: CatalogEntry) -> Result<()> {
+    entry.validate()?;
+
     let mut entries = if path.exists() {
-        let raw = std::fs::read_to_string(path)?;
-        parse_catalog_json(&raw).unwrap_or_default()
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read local catalog {}", path.display()))?;
+        parse_catalog_json(&raw)
+            .with_context(|| format!("local catalog {} is malformed; refusing to overwrite", path.display()))?
     } else {
         Vec::new()
     };
@@ -261,7 +356,9 @@ pub fn upsert_local_entry(path: &Path, entry: CatalogEntry) -> Result<()> {
         version: 1,
         models: entries,
     };
-    std::fs::write(path, serde_json::to_string_pretty(&feed)?)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&feed)?)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -284,7 +381,7 @@ fn builtin_openweight_entries() -> Vec<CatalogEntry> {
             quantization: "Q4_K_M".into(),
             license: "Llama-3.3-Community".into(),
             size_bytes: 42_520_000_000,
-            magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=Llama-3.3-70B-Instruct-Q4_K_M.gguf".into(),
+            magnet: None,
             source_url: Some("https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct".into()),
             description: "Meta Llama 3.3 70B instruction-tuned OpenWeight model quantized to Q4_K_M GGUF.".into(),
             tags: vec!["chat".into(), "instruct".into(), "openweight".into(), "llama".into()],
@@ -298,7 +395,7 @@ fn builtin_openweight_entries() -> Vec<CatalogEntry> {
             quantization: "Q4_K_M".into(),
             license: "Apache-2.0".into(),
             size_bytes: 19_850_000_000,
-            magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf".into(),
+            magnet: None,
             source_url: Some("https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF".into()),
             description: "Apache-2.0 OpenWeight coding specialist model in Q4_K_M GGUF.".into(),
             tags: vec!["code".into(), "instruct".into(), "openweight".into(), "apache-2.0".into()],
@@ -312,7 +409,7 @@ fn builtin_openweight_entries() -> Vec<CatalogEntry> {
             quantization: "Q4_K_M".into(),
             license: "MIT".into(),
             size_bytes: 8_990_000_000,
-            magnet: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333&dn=DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf".into(),
+            magnet: None,
             source_url: Some("https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B".into()),
             description: "MIT-licensed OpenWeight reasoning model distilled from DeepSeek-R1.".into(),
             tags: vec!["reasoning".into(), "math".into(), "openweight".into(), "mit".into()],
@@ -326,7 +423,7 @@ fn builtin_openweight_entries() -> Vec<CatalogEntry> {
             quantization: "BF16".into(),
             license: "Apache-2.0".into(),
             size_bytes: 47_200_000_000,
-            magnet: "magnet:?xt=urn:btih:4444444444444444444444444444444444444444&dn=Mistral-Small-24B-Instruct-BF16".into(),
+            magnet: None,
             source_url: Some("https://huggingface.co/mistralai/Mistral-Small-24B-Instruct-2501".into()),
             description: "Full-precision BF16 Apache-2.0 OpenWeight SafeTensors checkpoint.".into(),
             tags: vec!["chat".into(), "multilingual".into(), "openweight".into(), "safetensors".into()],
@@ -340,7 +437,7 @@ fn builtin_openweight_entries() -> Vec<CatalogEntry> {
             quantization: "Q4_K_M".into(),
             license: "Gemma".into(),
             size_bytes: 7_300_000_000,
-            magnet: "magnet:?xt=urn:btih:5555555555555555555555555555555555555555&dn=gemma-3-12b-it-Q4_K_M.gguf".into(),
+            magnet: None,
             source_url: Some("https://huggingface.co/google/gemma-3-12b-it".into()),
             description: "Google Gemma 3 12B multimodal OpenWeight model quantized to Q4_K_M.".into(),
             tags: vec!["vision".into(), "chat".into(), "openweight".into(), "gemma".into()],
@@ -354,7 +451,7 @@ fn builtin_openweight_entries() -> Vec<CatalogEntry> {
             quantization: "FP16".into(),
             license: "MIT".into(),
             size_bytes: 1_620_000_000,
-            magnet: "magnet:?xt=urn:btih:6666666666666666666666666666666666666666&dn=whisper-large-v3-turbo".into(),
+            magnet: None,
             source_url: Some("https://huggingface.co/openai/whisper-large-v3-turbo".into()),
             description: "Fast multilingual OpenWeight speech recognition model under MIT license.".into(),
             tags: vec!["audio".into(), "asr".into(), "speech".into(), "openweight".into()],
@@ -382,7 +479,26 @@ mod tests {
     }
 
     #[test]
-    fn local_catalog_upsert_and_merge() {
+    fn placeholder_magnet_is_rejected() {
+        let bad = CatalogEntry {
+            id: "bad-entry".into(),
+            name: "Bad".into(),
+            family: "llama".into(),
+            parameters: "7B".into(),
+            format: "gguf".into(),
+            quantization: "Q4_K_M".into(),
+            license: "Apache-2.0".into(),
+            size_bytes: 1000,
+            magnet: Some("magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into()),
+            source_url: None,
+            description: "Synthetic placeholder".into(),
+            tags: vec![],
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn local_catalog_upsert_and_merge_preserves_corrupt_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("local_catalog.json");
         let custom = CatalogEntry {
@@ -394,16 +510,21 @@ mod tests {
             quantization: "Q8_0".into(),
             license: "Apache-2.0".into(),
             size_bytes: 3_200_000_000,
-            magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            magnet: Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()),
             source_url: None,
             description: "Local OpenWeight test model.".into(),
             tags: vec!["openweight".into(), "local".into()],
         };
-        upsert_local_entry(&path, custom).unwrap();
+        upsert_local_entry(&path, custom.clone()).unwrap();
 
         let mut catalog = ModelCatalog::builtin();
         let loaded = catalog.load_file(&path).unwrap();
         assert_eq!(loaded, 1);
-        assert!(catalog.get("my-custom-openweight-3b").is_some());
+        assert!(catalog.get("my-custom-openweight-3b").unwrap().is_downloadable());
+
+        // Malformed local catalog must error rather than overwrite.
+        std::fs::write(&path, "{broken json").unwrap();
+        assert!(upsert_local_entry(&path, custom).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken json");
     }
 }

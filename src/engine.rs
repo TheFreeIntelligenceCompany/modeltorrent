@@ -356,8 +356,11 @@ pub fn inspect_torrent_bytes(bytes: &[u8]) -> Result<TorrentInspection> {
 
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
-    for f in parsed.iter_file_details() {
-        let path = f.filename.to_string();
+    for f in parsed.info.data.iter_file_details_raw(None)? {
+        let path = f
+            .filename
+            .to_string()
+            .unwrap_or_else(|_| "<invalid-utf8>".to_string());
         total_bytes = total_bytes.saturating_add(f.len);
         files.push(TorrentFileSummary {
             path,

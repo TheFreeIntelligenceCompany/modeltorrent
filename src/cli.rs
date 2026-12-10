@@ -498,7 +498,7 @@ async fn cmd_get(
         if as_json {
             println!(
                 "{}",
-                serde_json::json!({
+                serde_json::to_string_pretty(&serde_json::json!({
                     "dry_run": true,
                     "source": resolved_source,
                     "output_dir": output_dir,
@@ -506,7 +506,7 @@ async fn cmd_get(
                     "peers": args.peers,
                     "catalog_entry": resolved_entry,
                     "torrent": inspection,
-                })
+                }))?
             );
         } else {
             println!("Dry run — no files will be downloaded:");
@@ -752,13 +752,13 @@ async fn cmd_publish(
         if as_json {
             println!(
                 "{}",
-                serde_json::json!({
+                serde_json::to_string_pretty(&serde_json::json!({
                     "dry_run": true,
                     "source_path": canonical,
                     "torrent_output": torrent_out,
                     "trackers": trackers,
                     "manifest": manifest,
-                })
+                }))?
             );
         } else {
             println!("Dry run — no files written:");

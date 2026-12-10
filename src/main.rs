@@ -12,6 +12,7 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     // Detect output mode before parsing so even Clap usage errors emit valid JSON/NDJSON.

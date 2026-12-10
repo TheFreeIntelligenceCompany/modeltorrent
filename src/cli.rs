@@ -351,6 +351,12 @@ pub enum CatalogAction {
 
 /// Main CLI dispatcher.
 pub async fn run(cli: Cli) -> Result<()> {
+    if cli.json && cli.is_ndjson() {
+        return Err(
+            AppError::usage("cannot combine --json and --ndjson; choose one output mode").into(),
+        );
+    }
+
     let mut cfg = match &cli.config {
         Some(p) => {
             if p.exists() {

@@ -119,24 +119,7 @@ pub fn classify_error(
 /// or as a one-line NDJSON error event when `--ndjson` is active, or human text otherwise.
 pub fn report_error(err: &anyhow::Error, as_json: bool, as_ndjson: bool) -> i32 {
     let (exit_code, message, hint, details) = classify_error(err);
-    if as_ndjson {
-        let line = serde_json::json!({
-            "event": "error",
-            "code": exit_code.code_str(),
-            "exit_code": exit_code.as_i32(),
-            "message": message,
-            "hint": hint,
-            "details": details,
-        });
-        if let Ok(s) = serde_json::to_string(&line) {
-            println!("{s}");
-        }
-        eprintln!(
-            "modeltorrent: error {}: {}",
-            exit_code.code_str(),
-            message
-        );
-    } else if as_json {
+    if as_json {
         let env = JsonErrorEnvelope {
             error: JsonErrorBody {
                 code: exit_code.code_str(),
@@ -148,6 +131,23 @@ pub fn report_error(err: &anyhow::Error, as_json: bool, as_ndjson: bool) -> i32 
         };
         if let Ok(serialized) = serde_json::to_string_pretty(&env) {
             println!("{serialized}");
+        }
+        eprintln!(
+            "modeltorrent: error {}: {}",
+            exit_code.code_str(),
+            message
+        );
+    } else if as_ndjson {
+        let line = serde_json::json!({
+            "event": "error",
+            "code": exit_code.code_str(),
+            "exit_code": exit_code.as_i32(),
+            "message": message,
+            "hint": hint,
+            "details": details,
+        });
+        if let Ok(s) = serde_json::to_string(&line) {
+            println!("{s}");
         }
         eprintln!(
             "modeltorrent: error {}: {}",

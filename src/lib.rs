@@ -4,6 +4,8 @@
 pub mod catalog;
 pub mod cli;
 pub mod config;
+pub mod docs;
 pub mod engine;
+pub mod error;
 pub mod manifest;
 pub mod ui;

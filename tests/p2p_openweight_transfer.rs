@@ -61,7 +61,7 @@ async fn end_to_end_openweight_p2p_transfer_and_verify() {
     .unwrap();
 
     let seeder_port = seeder
-        .tcp_listen_port()
+        .listen_port()
         .expect("seeder should bind an ephemeral TCP port");
     let seeder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), seeder_port);
 

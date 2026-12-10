@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use librqbit::limits::LimitsConfig;
+use librqbit::spawn_utils::BlockingSpawner;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBuf, CreateTorrentOptions,
+    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::config::recommended_piece_length;
+use crate::error::AppError;
 
 /// Configuration for spinning up a `ModelTorrentEngine` BitTorrent session.
 #[derive(Debug, Clone)]
@@ -85,7 +87,7 @@ pub struct TorrentInspection {
     pub magnet_uri: String,
 }
 
-/// Live transfer telemetry snapshot suitable for CLI progress bars or a future GUI/TUI.
+/// Live transfer telemetry snapshot suitable for CLI progress bars, NDJSON streams, or a future GUI/TUI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferSnapshot {
     pub state: String,
@@ -94,8 +96,8 @@ pub struct TransferSnapshot {
     pub uploaded_bytes: u64,
     pub download_bps: u64,
     pub upload_bps: u64,
-    pub live_peers: usize,
-    pub seen_peers: usize,
+    pub live_peers: u32,
+    pub seen_peers: u32,
     pub finished: bool,
     pub error: Option<String>,
 }
@@ -134,8 +136,11 @@ impl ModelTorrentEngine {
         };
 
         let opts = SessionOptions {
-            disable_dht: cfg.disable_dht,
-            disable_dht_persistence: cfg.disable_dht,
+            dht: if cfg.disable_dht {
+                None
+            } else {
+                Some(Default::default())
+            },
             disable_trackers: cfg.disable_trackers,
             persistence,
             fastresume: true,
@@ -156,9 +161,14 @@ impl ModelTorrentEngine {
         &self.session
     }
 
+    /// Return the local TCP/uTP listen socket address assigned by the OS.
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        self.session.listen_addr()
+    }
+
     /// Return the local TCP/uTP listen port assigned by the OS (useful when binding to port 0).
-    pub fn tcp_listen_port(&self) -> Option<u16> {
-        self.session.tcp_listen_port()
+    pub fn listen_port(&self) -> Option<u16> {
+        self.session.listen_addr().map(|a| a.port())
     }
 
     /// Gracefully stop the BitTorrent session and flush persistence state.
@@ -176,6 +186,15 @@ impl ModelTorrentEngine {
         write_torrent_to: Option<&Path>,
         seed: bool,
     ) -> Result<(CreatedModelTorrent, Option<Arc<ManagedTorrent>>)> {
+        if let Some(pl) = piece_length {
+            if pl < 16 * 1024 || !pl.is_power_of_two() {
+                return Err(AppError::usage(format!(
+                    "piece_size must be a power of two >= 16384 bytes, got {pl}"
+                ))
+                .into());
+            }
+        }
+
         let total_bytes = compute_path_bytes(path)?;
         let chosen_piece_len = piece_length.unwrap_or_else(|| recommended_piece_length(total_bytes));
 
@@ -193,7 +212,11 @@ impl ModelTorrentEngine {
                 .map_err(|e| anyhow::anyhow!("failed to create and serve torrent: {e}"))?;
             (res, Some(h))
         } else {
-            let res = librqbit::create_torrent(path, create_opts, self.session.spawner())
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let spawner = BlockingSpawner::new(threads);
+            let res = librqbit::create_torrent(path, create_opts, &spawner)
                 .await
                 .context("failed to create torrent")?;
             (res, None)
@@ -257,9 +280,11 @@ impl ModelTorrentEngine {
                 .with_context(|| format!("failed to read torrent file {}", local_path.display()))?;
             AddTorrent::from_bytes(bytes)
         } else {
-            anyhow::bail!(
-                "source '{source}' is not a magnet URI, HTTP(S) URL, or existing .torrent file"
-            );
+            return Err(AppError::not_found(format!(
+                "source '{source}' is not a catalog ID, magnet URI, HTTP(S) URL, or existing .torrent file"
+            ))
+            .with_hint("Run `modeltorrent search` to browse OpenWeight models or pass a valid .torrent path.")
+            .into());
         };
 
         self.add_torrent_inner(add, opts).await
@@ -316,10 +341,8 @@ impl ModelTorrentEngine {
 
 /// Inspect a `.torrent` file from raw bytes without starting a BitTorrent session.
 pub fn inspect_torrent_bytes(bytes: &[u8]) -> Result<TorrentInspection> {
-    let parsed = librqbit::librqbit_core::torrent_metainfo::torrent_from_bytes::<
-        librqbit::librqbit_buffers::ByteBuf,
-    >(bytes)
-    .context("failed to parse .torrent metainfo")?;
+    let parsed = librqbit::torrent_from_bytes::<ByteBuf>(bytes)
+        .context("failed to parse .torrent metainfo")?;
 
     let infohash = parsed.info_hash.as_string();
     let name = parsed
@@ -366,7 +389,7 @@ pub fn inspect_torrent_bytes(bytes: &[u8]) -> Result<TorrentInspection> {
 pub fn snapshot_stats(handle: &ManagedTorrent) -> TransferSnapshot {
     let stats = handle.stats();
     let state = match stats.state {
-        TorrentStatsState::Initializing => "initializing",
+        TorrentStatsState::Initializing { .. } => "initializing",
         TorrentStatsState::Live => "live",
         TorrentStatsState::Paused => "paused",
         TorrentStatsState::Error => "error",

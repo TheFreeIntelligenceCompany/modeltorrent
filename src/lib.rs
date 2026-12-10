@@ -1,0 +1,9 @@
+//! ModelTorrent — high-performance Rust library & CLI for discovering, downloading,
+//! verifying, and seeding **OpenWeight** AI/ML models over modern BitTorrent (`librqbit`).
+
+pub mod catalog;
+pub mod cli;
+pub mod config;
+pub mod engine;
+pub mod manifest;
+pub mod ui;

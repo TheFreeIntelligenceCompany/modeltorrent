@@ -24,7 +24,9 @@ struct Node: Codable, Identifiable, Hashable, Sendable {
     /// The local token only goes to a daemon on this Mac, even when MODELTORRENT_DAEMON_URL points elsewhere.
     static func isLoopback(_ url: URL?) -> Bool {
         guard let host = url?.host()?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased() else { return false }
-        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+        if host == "localhost" || host == "::1" { return true }
+        var addr = in_addr()
+        return inet_pton(AF_INET, host, &addr) == 1 && UInt32(bigEndian: addr.s_addr) >> 24 == 127
     }
 }
 

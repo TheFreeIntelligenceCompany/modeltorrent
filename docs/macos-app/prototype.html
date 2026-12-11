@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ModelTorrent for macOS: Liquid Glass prototype</title>
+<style>
+/* ---------- Tokens ---------- */
+:root {
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --accent: #0a84ff;
+  --green: #30d158;
+  --orange: #ff9f0a;
+  --red: #ff453a;
+  --purple: #bf5af2;
+  --text: #1d1d1f;
+  --text2: rgba(29,29,31,.62);
+  --text3: rgba(29,29,31,.42);
+  --sep: rgba(0,0,0,.08);
+  --content-bg: rgba(255,255,255,.94);
+  --row-hover: rgba(0,0,0,.035);
+  --row-sel: rgba(10,132,255,.14);
+  --glass-bg: rgba(255,255,255,.42);
+  --glass-strong: rgba(255,255,255,.62);
+  --glass-edge: rgba(255,255,255,.75);
+  --glass-edge-low: rgba(255,255,255,.18);
+  --glass-shadow: 0 1px 1px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.12), 0 30px 60px rgba(0,0,0,.10);
+  --control: rgba(255,255,255,.55);
+  --control-hover: rgba(255,255,255,.8);
+  --track: rgba(0,0,0,.08);
+  --blur: blur(28px) saturate(190%);
+  --menubar: rgba(255,255,255,.28);
+  /* concentric radii: window 26, inset 8 -> sidebar 18, inset 6 -> row 12 */
+  --r-window: 26px; --r-panel: 18px; --r-row: 12px; --r-pop: 24px;
+  color-scheme: light;
+}
+html.dark {
+  --text: #f5f5f7;
+  --text2: rgba(245,245,247,.64);
+  --text3: rgba(245,245,247,.40);
+  --sep: rgba(255,255,255,.09);
+  --content-bg: rgba(28,28,30,.94);
+  --row-hover: rgba(255,255,255,.05);
+  --row-sel: rgba(10,132,255,.26);
+  --glass-bg: rgba(40,40,46,.38);
+  --glass-strong: rgba(44,44,50,.62);
+  --glass-edge: rgba(255,255,255,.28);
+  --glass-edge-low: rgba(255,255,255,.06);
+  --glass-shadow: 0 1px 1px rgba(0,0,0,.3), 0 10px 30px rgba(0,0,0,.35), 0 30px 70px rgba(0,0,0,.35);
+  --control: rgba(255,255,255,.10);
+  --control-hover: rgba(255,255,255,.18);
+  --track: rgba(255,255,255,.12);
+  --menubar: rgba(0,0,0,.18);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  font: 13px/1.38 var(--font); color: var(--text);
+  -webkit-font-smoothing: antialiased; overflow: hidden; user-select: none;
+}
+button { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-size: 11.5px; }
+.muted { color: var(--text2); }
+.faint { color: var(--text3); }
+
+/* ---------- Wallpaper (Tahoe-like) ---------- */
+.desktop {
+  position: fixed; inset: 0;
+  background:
+    radial-gradient(60% 70% at 15% 85%, #ff8a5c 0%, transparent 60%),
+    radial-gradient(55% 60% at 85% 20%, #6a5cff 0%, transparent 62%),
+    radial-gradient(70% 70% at 70% 90%, #1fb5c9 0%, transparent 60%),
+    radial-gradient(60% 50% at 30% 10%, #f5c2ff 0%, transparent 60%),
+    linear-gradient(160deg, #3a4fd8, #0f1c4d);
+}
+html.dark .desktop { filter: brightness(.55) saturate(1.1); }
+
+/* ---------- Liquid Glass material ---------- */
+.glass {
+  position: relative;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  border: 0.5px solid var(--glass-edge-low);
+  box-shadow: var(--glass-shadow),
+    inset 0 1px 0 var(--glass-edge),          /* top specular edge */
+    inset 0 -1px 0 var(--glass-edge-low),     /* bottom lip */
+    inset 1px 0 0 var(--glass-edge-low), inset -1px 0 0 var(--glass-edge-low);
+}
+.glass::before { /* specular sheen: light hitting the upper-left curve */
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(155deg, rgba(255,255,255,.38) 0%, rgba(255,255,255,.06) 22%, transparent 45%, transparent 80%, rgba(255,255,255,.08) 100%);
+  mix-blend-mode: overlay;
+}
+html.dark .glass::before { background: linear-gradient(155deg, rgba(255,255,255,.16) 0%, transparent 35%, transparent 85%, rgba(255,255,255,.05) 100%); }
+.glass > * { position: relative; }
+
+/* Glass controls: capsules, used only on the control layer */
+.gbtn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 30px; padding: 0 13px; border-radius: 999px; border: 0; cursor: default;
+  background: var(--control);
+  box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 0 0 0.5px var(--glass-edge-low), 0 1px 3px rgba(0,0,0,.08);
+  -webkit-backdrop-filter: blur(12px) saturate(180%); backdrop-filter: blur(12px) saturate(180%);
+  transition: background .15s, transform .12s;
+  font-weight: 500; white-space: nowrap;
+}
+.gbtn:hover { background: var(--control-hover); }
+.gbtn:active { transform: scale(.96); }
+.gbtn.icon { width: 30px; padding: 0; }
+.gbtn.prominent { background: var(--accent); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 2px 8px rgba(10,132,255,.35); }
+.gbtn.prominent:hover { background: #2a94ff; }
+.gbtn.sm { height: 24px; padding: 0 10px; font-size: 12px; }
+.gbtn.sm.icon { width: 24px; padding: 0; }
+.gbtn svg { width: 15px; height: 15px; }
+.gbtn.sm svg { width: 13px; height: 13px; }
+.group { display: inline-flex; border-radius: 999px; background: var(--control); box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 0 0 .5px var(--glass-edge-low), 0 1px 3px rgba(0,0,0,.08); padding: 0 3px; }
+.group .gbtn { background: transparent; box-shadow: none; }
+.group .gbtn:hover { background: var(--control-hover); }
+
+/* ---------- Menu bar ---------- */
+.menubar {
+  position: fixed; top: 0; left: 0; right: 0; height: 28px; z-index: 50;
+  display: flex; align-items: center; padding: 0 10px; gap: 2px;
+  background: var(--menubar);
+  -webkit-backdrop-filter: blur(30px) saturate(180%); backdrop-filter: blur(30px) saturate(180%);
+  color: #fff; font-size: 13px; text-shadow: 0 0 6px rgba(0,0,0,.18);
+}
+.menubar .m { padding: 2px 9px; border-radius: 6px; }
+.menubar .m.b { font-weight: 700; }
+.menubar .spacer { flex: 1; }
+.menubar .si { height: 22px; min-width: 26px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; padding: 0 6px; gap: 5px; }
+.menubar .si svg { width: 16px; height: 16px; }
+.menubar .si.app.active, .menubar .si.app:hover { background: rgba(255,255,255,.22); }
+.menubar .rate { font: 600 10px/1.05 var(--font); font-variant-numeric: tabular-nums; text-align: right; }
+.si.app .glyph { position: relative; display: inline-flex; }
+.si.app.down .glyph .arr { animation: pulse 1.4s ease-in-out infinite; }
+.si.app.off .glyph { opacity: .6; }
+@keyframes pulse { 50% { opacity: .35; } }
+
+/* ---------- Popover ---------- */
+.popover {
+  position: fixed; top: 34px; width: 356px; z-index: 60;
+  border-radius: var(--r-pop); padding: 14px;
+  background: var(--glass-strong);
+  transform-origin: top center; transition: opacity .18s, transform .22s cubic-bezier(.2,.9,.3,1.2);
+}
+.popover.hidden { opacity: 0; transform: scale(.92) translateY(-6px); pointer-events: none; }
+.pop-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.pop-head .title { font-weight: 600; font-size: 14px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+.dot.ok { background: var(--green); box-shadow: 0 0 0 3px rgba(48,209,88,.22); }
+.dot.off { background: var(--red); box-shadow: 0 0 0 3px rgba(255,69,58,.2); }
+.card { /* content surface inside glass: more opaque so text stays legible */
+  background: var(--content-bg); border-radius: 14px; padding: 12px;
+  box-shadow: 0 0 0 .5px var(--sep);
+}
+.rates { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.rate-big { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.2px; }
+.rate-lbl { font-size: 11px; color: var(--text2); display: flex; gap: 4px; align-items: center; }
+.spark { width: 100%; height: 38px; display: block; margin-top: 8px; }
+.pop-sub { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text2); margin-top: 8px; }
+.sec-lbl { font-size: 11px; font-weight: 600; color: var(--text2); text-transform: uppercase; letter-spacing: .4px; margin: 14px 4px 6px; display: flex; justify-content: space-between; }
+.xfer { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 9px 10px; border-radius: var(--r-row); align-items: center; }
+.xfer + .xfer { border-top: .5px solid var(--sep); border-radius: 0; }
+.xfer .nm { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.xfer .meta { font-size: 11px; color: var(--text2); font-variant-numeric: tabular-nums; grid-column: 1; }
+.bar { height: 5px; border-radius: 3px; background: var(--track); overflow: hidden; grid-column: 1; }
+.bar > i { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width .9s linear; }
+.bar.seed > i { background: var(--green); } .bar.paused > i { background: var(--orange); } .bar.err > i { background: var(--red); }
+.xfer .gbtn { grid-row: 1 / span 3; grid-column: 2; }
+.actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+.actions .gbtn { height: 52px; flex-direction: column; gap: 3px; border-radius: 16px; font-size: 11.5px; }
+.actions .gbtn svg { width: 17px; height: 17px; }
+.empty { text-align: center; padding: 22px 14px; }
+.empty .big { width: 44px; height: 44px; margin: 0 auto 10px; color: var(--text3); }
+.empty h3 { margin: 0 0 4px; font-size: 15px; }
+.empty p { margin: 0 0 14px; color: var(--text2); }
+
+/* ---------- Window ---------- */
+.window {
+  position: fixed; left: 50%; top: 52px; transform: translateX(-50%);
+  width: min(1160px, calc(100vw - 48px)); height: min(720px, calc(100vh - 120px));
+  border-radius: var(--r-window); overflow: hidden; z-index: 20;
+  display: grid; grid-template-columns: 236px 1fr;
+  /* window frame is glass so the sidebar column shows the blurred wallpaper; content column is opaque */
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(40px) saturate(180%); backdrop-filter: blur(40px) saturate(180%);
+  box-shadow: 0 0 0 .5px rgba(0,0,0,.18), 0 22px 70px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.4);
+  transition: opacity .2s, transform .25s;
+}
+.window.hidden { opacity: 0; transform: translateX(-50%) scale(.96); pointer-events: none; }
+/* Sidebar is a floating glass panel inset 8px; radius = window radius - inset (concentric) */
+.sidebar {
+  margin: 8px 0 8px 8px; border-radius: var(--r-panel); padding: 46px 8px 10px;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.traffic { position: absolute; top: 18px; left: 18px; display: flex; gap: 8px; z-index: 5; }
+.traffic span { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.2); }
+.traffic .c { background: #ff5f57; } .traffic .mi { background: #febc2e; } .traffic .z { background: #28c840; }
+.nav { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border-radius: var(--r-row); cursor: default; font-weight: 500; }
+.nav svg { width: 17px; height: 17px; color: var(--accent); }
+.nav:hover { background: var(--row-hover); }
+.nav.on { background: var(--row-sel); }
+.nav .badge { margin-left: auto; font-size: 11px; color: var(--text2); font-variant-numeric: tabular-nums; }
+.side-lbl { font-size: 11px; font-weight: 600; color: var(--text3); padding: 12px 10px 4px; }
+.side-foot { margin-top: auto; padding: 10px; font-size: 11.5px; color: var(--text2); display: flex; gap: 8px; align-items: center; border-radius: var(--r-row); }
+
+.main { display: flex; flex-direction: column; min-width: 0; position: relative; background: var(--content-bg); }
+/* Toolbar: glass controls float over content; no opaque bar */
+.toolbar { position: absolute; top: 0; left: 0; right: 0; height: 62px; padding: 14px 16px 0 22px; display: flex; align-items: center; gap: 10px; z-index: 4; }
+.toolbar h1 { font-size: 16px; font-weight: 700; margin: 0; letter-spacing: -.2px; }
+.toolbar .sub { color: var(--text2); font-size: 12px; margin-left: 2px; }
+.toolbar .grow { flex: 1; }
+.search { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; width: 220px; border-radius: 999px; background: var(--control); box-shadow: inset 0 1px 0 var(--glass-edge), inset 0 0 0 .5px var(--glass-edge-low), 0 1px 3px rgba(0,0,0,.08); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+.search svg { width: 14px; height: 14px; color: var(--text2); flex: none; }
+.search input { border: 0; outline: 0; background: transparent; font: inherit; color: var(--text); width: 100%; }
+.content { flex: 1; overflow: auto; padding: 66px 22px 22px; }
+.content::-webkit-scrollbar { width: 0; }
+/* scroll-edge effect: content fades under the floating toolbar */
+.main::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 64px; z-index: 3; pointer-events: none;
+  background: linear-gradient(var(--content-bg) 55%, transparent); }
+
+/* Tables and lists */
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
+th { text-align: left; font-size: 11px; font-weight: 600; color: var(--text2); padding: 6px; border-bottom: .5px solid var(--sep); white-space: nowrap; cursor: default; }
+th.sortable:hover { color: var(--text); }
+th .arrow { color: var(--accent); }
+td { padding: 8px 6px; border-bottom: .5px solid var(--sep); white-space: nowrap; }
+td.name { max-width: 250px; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+tr.row:hover td { background: var(--row-hover); }
+tr.row.sel td { background: var(--row-sel); }
+tr.row.sel td:first-child { border-radius: 10px 0 0 10px; } tr.row.sel td:last-child { border-radius: 0 10px 10px 0; }
+td .bar { width: 64px; display: inline-block; vertical-align: middle; margin-right: 6px; }
+.num { text-align: right; }
+.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.pill.seed { color: #1a9d45; background: rgba(48,209,88,.14); }
+.pill.down { color: var(--accent); background: rgba(10,132,255,.13); }
+.pill.paused { color: #c77800; background: rgba(255,159,10,.15); }
+.pill.err { color: #d92b20; background: rgba(255,69,58,.14); }
+.pill.init, .pill.sync { color: var(--purple); background: rgba(191,90,242,.13); }
+html.dark .pill.seed { color: var(--green); } html.dark .pill.paused { color: var(--orange); } html.dark .pill.err { color: var(--red); }
+.tag { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px; background: var(--track); color: var(--text2); }
+
+.inspector { margin-top: 14px; display: grid; grid-template-columns: 1.6fr 1fr; gap: 12px; }
+.kv { display: grid; grid-template-columns: 74px 1fr; gap: 5px 10px; font-size: 12px; }
+.kv dt { color: var(--text2); } .kv dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.errtxt { color: var(--red); white-space: normal !important; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.mcard { background: var(--content-bg); border-radius: 16px; padding: 14px; box-shadow: 0 0 0 .5px var(--sep), 0 1px 2px rgba(0,0,0,.04); display: flex; flex-direction: column; gap: 8px; }
+html.dark .mcard { background: rgba(255,255,255,.04); }
+.mcard h4 { margin: 0; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mcard .tags { display: flex; gap: 5px; flex-wrap: wrap; }
+.mcard .row2 { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text2); }
+.mcard .acts { display: flex; gap: 6px; margin-top: 2px; }
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+.kpi { background: var(--content-bg); border-radius: 16px; padding: 14px; box-shadow: 0 0 0 .5px var(--sep); }
+html.dark .kpi { background: rgba(255,255,255,.04); }
+.kpi .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+.kpi .l { font-size: 11.5px; color: var(--text2); }
+.hbar { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
+.hbar i { display: block; height: 100%; background: var(--green); border-radius: 4px; }
+
+.form { max-width: 640px; }
+.fgroup { background: var(--content-bg); border-radius: 14px; box-shadow: 0 0 0 .5px var(--sep); margin-bottom: 18px; }
+html.dark .fgroup { background: rgba(255,255,255,.04); }
+.fgroup h5 { margin: 0; padding: 0 4px 6px; font-size: 12px; color: var(--text2); font-weight: 600; }
+.frow { display: flex; align-items: center; gap: 12px; padding: 10px 14px; min-height: 42px; }
+.frow + .frow { border-top: .5px solid var(--sep); }
+.frow label { flex: 1; }
+.frow input[type=text] { width: 300px; height: 26px; border-radius: 7px; border: 0; padding: 0 8px; font: inherit; color: var(--text); background: var(--track); outline: none; }
+.frow input[type=text]:focus { box-shadow: 0 0 0 3px rgba(10,132,255,.4); }
+.switch { width: 38px; height: 22px; border-radius: 999px; background: var(--track); position: relative; cursor: default; transition: background .2s; flex: none; border: 0; padding: 0; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: left .2s; }
+.switch.on { background: var(--green); } .switch.on::after { left: 18px; }
+pre.snip { margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--track); font: 11.5px/1.45 var(--mono); user-select: text; white-space: pre; overflow: auto; }
+
+.banner { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-radius: 12px; margin-bottom: 14px; background: rgba(255,159,10,.13); color: var(--text); }
+.banner.err { background: rgba(255,69,58,.12); }
+.banner svg { width: 18px; height: 18px; flex: none; color: var(--orange); }
+.banner.err svg { color: var(--red); }
+
+/* ---------- Sheet (Add) ---------- */
+.scrim { position: fixed; inset: 0; z-index: 70; display: flex; align-items: flex-start; justify-content: center; padding-top: 140px; background: rgba(0,0,0,.12); }
+.scrim.hidden { display: none; }
+.sheet { width: 460px; border-radius: 24px; padding: 18px; background: var(--glass-strong); }
+.sheet h3 { margin: 0 0 4px; font-size: 15px; }
+.sheet input { width: 100%; height: 34px; border-radius: 10px; border: 0; padding: 0 12px; font: 12px var(--mono); color: var(--text); background: var(--content-bg); box-shadow: 0 0 0 .5px var(--sep); outline: none; margin: 12px 0 8px; }
+.sheet input:focus { box-shadow: 0 0 0 3px rgba(10,132,255,.4); }
+.sheet .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text2); }
+
+/* ---------- Toast ---------- */
+.toast { position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%); z-index: 80; padding: 10px 16px; border-radius: 999px; background: var(--glass-strong); font-weight: 500; transition: opacity .2s, transform .2s; }
+.toast.hidden { opacity: 0; transform: translateX(-50%) translateY(10px); pointer-events: none; }
+
+/* ---------- Prototype controls (not part of the app) ---------- */
+.proto { position: fixed; right: 16px; bottom: 16px; z-index: 90; width: 230px; border-radius: 18px; padding: 12px 14px; background: var(--glass-strong); font-size: 12px; }
+.proto b { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .4px; color: var(--text2); margin-bottom: 6px; }
+.proto .frow { padding: 5px 0; min-height: 0; }
+.proto .frow + .frow { border: 0; }
+
+/* ---------- Accessibility preferences ---------- */
+@media (prefers-reduced-transparency: reduce) {
+  .glass, .popover, .sheet, .toast, .proto { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--content-bg); }
+  html:not(.dark) .glass, html:not(.dark) .popover { background: #f2f2f4; }
+  html.dark .glass, html.dark .popover { background: #232326; }
+  .glass::before { display: none; }
+  .window { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--content-bg); }
+  .gbtn, .search, .group { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .menubar { background: rgba(240,240,242,.96); color: #1d1d1f; text-shadow: none; }
+  html.dark .menubar { background: rgba(30,30,32,.96); color: #f5f5f7; }
+}
+html.reduce-t .glass, html.reduce-t .popover, html.reduce-t .sheet, html.reduce-t .toast, html.reduce-t .proto { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--content-bg); }
+html.reduce-t:not(.dark) .glass { background: #f2f2f4; } html.reduce-t.dark .glass { background: #232326; }
+html.reduce-t .glass::before { display: none; }
+html.reduce-t .window { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--content-bg); }
+@media (prefers-contrast: more) {
+  :root { --sep: rgba(0,0,0,.35); --text2: rgba(29,29,31,.85); --glass-edge-low: rgba(0,0,0,.45); }
+  html.dark { --sep: rgba(255,255,255,.4); --text2: rgba(245,245,247,.88); --glass-edge-low: rgba(255,255,255,.5); }
+  .glass, .gbtn, .search { outline: 1px solid var(--glass-edge-low); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="desktop" id="desktop"></div>
+
+<!-- Menu bar -->
+<div class="menubar">
+  <span class="m b" aria-hidden="true">&#63743;</span>
+  <span class="m b">ModelTorrent</span><span class="m">File</span><span class="m">Edit</span><span class="m">View</span><span class="m">Window</span><span class="m">Help</span>
+  <span class="spacer"></span>
+  <button class="si app" id="statusItem" style="background:none;border:0;color:#fff" aria-label="ModelTorrent status" aria-haspopup="dialog"></button>
+  <span class="si" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 18.5a1.6 1.6 0 1 1 0 3.2 1.6 1.6 0 0 1 0-3.2zm-4.6-3.1a6.6 6.6 0 0 1 9.2 0l-1.4 1.4a4.6 4.6 0 0 0-6.4 0zM4.3 12.3a11 11 0 0 1 15.4 0l-1.4 1.4a9 9 0 0 0-12.6 0zM1.2 9.2a15.4 15.4 0 0 1 21.6 0l-1.4 1.4a13.4 13.4 0 0 0-18.8 0z"/></svg></span>
+  <span class="si" aria-hidden="true"><svg viewBox="0 0 28 14" style="width:24px"><rect x=".5" y=".5" width="23" height="13" rx="3.5" fill="none" stroke="currentColor" opacity=".6"/><rect x="2" y="2" width="16" height="10" rx="2" fill="currentColor"/><rect x="25" y="4.5" width="2" height="5" rx="1" fill="currentColor" opacity=".6"/></svg></span>
+  <span class="si" id="clock" style="font-weight:500"></span>
+</div>
+
+<!-- Popover -->
+<div class="popover glass hidden" id="popover" role="dialog" aria-label="ModelTorrent"></div>
+
+<!-- Main window -->
+<div class="window" id="window">
+  <div class="traffic"><span class="c" id="closeWin" title="Close"></span><span class="mi"></span><span class="z"></span></div>
+  <nav class="sidebar glass" id="sidebar" aria-label="Sections"></nav>
+  <div class="main">
+    <div class="toolbar">
+      <h1 id="secTitle"></h1><span class="sub" id="secSub"></span>
+      <span class="grow"></span>
+      <span id="secActions"></span>
+      <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg><input id="search" placeholder="Search" aria-label="Search"></div>
+      <button class="gbtn prominent" id="addBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add</button>
+    </div>
+    <div class="content" id="content"></div>
+  </div>
+</div>
+
+<!-- Add sheet -->
+<div class="scrim hidden" id="scrim">
+  <div class="sheet glass" role="dialog" aria-label="Add model">
+    <h3>Add a model</h3>
+    <div class="muted">Paste a magnet link, a .torrent URL, or a catalog model ID. Calls <span class="mono">POST /v1/torrents/add</span>.</div>
+    <input id="addInput" placeholder="magnet:?xt=urn:btih:... or qwen2.5-7b-instruct-q4_k_m">
+    <label class="check"><button class="switch" id="verifySw" aria-label="Verify after download"></button> Verify SHA-256 after download</label>
+    <div class="foot"><button class="gbtn" id="addCancel">Cancel</button><button class="gbtn prominent" id="addGo">Download</button></div>
+  </div>
+</div>
+
+<div class="toast glass hidden" id="toast"></div>
+
+<!-- Prototype-only controls -->
+<div class="proto glass" id="proto">
+  <b>Prototype controls</b>
+  <div class="frow"><label>Daemon running</label><button class="switch on" data-t="running"></button></div>
+  <div class="frow"><label>Empty library</label><button class="switch" data-t="emptyLib"></button></div>
+  <div class="frow"><label>Hub offline</label><button class="switch" data-t="hubOffline"></button></div>
+  <div class="frow"><label>Dark appearance</label><button class="switch" data-t="dark"></button></div>
+  <div class="frow"><label>Reduce transparency</label><button class="switch" data-t="reduceT"></button></div>
+</div>
+
+<script>
+/* ---------- Icons ---------- */
+const I = {
+  app: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8 20 7.4v9.2L12 21.2 4 16.6V7.4z"/><path class="arr" d="M12 8v7m-3-3 3 3 3-3"/></svg>',
+  appOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8 20 7.4v9.2L12 21.2 4 16.6V7.4z" stroke-dasharray="3 2.4"/><path d="M4 4l16 16"/></svg>',
+  library: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="4" width="4" height="16" rx="1"/><rect x="9" y="4" width="4" height="16" rx="1"/><path d="m15.5 5.2 3.8-1 3 15.4-3.8 1z"/></svg>',
+  transfers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16m0 0-4-4m4 4 4-4M17 20V4m0 0-4 4m4-4 4 4"/></svg>',
+  discover: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>',
+  seeding: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7m7 0a5 5 0 0 0 0-7M5.6 5.6a9 9 0 0 0 0 12.8m12.8 0a9 9 0 0 0 0-12.8"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9 7 7m10 10 2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>',
+  window: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg>',
+  magnet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 4v7a7 7 0 0 0 14 0V4h-4v7a3 3 0 0 1-6 0V4z"/><path d="M5 8h4m6 0h4"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M10.3 3.9 1.8 18.5A2 2 0 0 0 3.5 21.5h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9a1 1 0 0 1 1 1v4a1 1 0 0 1-2 0v-4a1 1 0 0 1 1-1zm0 7.2a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4z"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
+  power: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v8M6.3 6.8a8 8 0 1 0 11.4 0"/></svg>',
+  down: '<svg viewBox="0 0 12 12" width="10" height="10" fill="currentColor"><path d="M6 11 1 5h3V1h4v4h3z"/></svg>',
+  up: '<svg viewBox="0 0 12 12" width="10" height="10" fill="currentColor"><path d="M6 1l5 6H8v4H4V7H1z"/></svg>',
+};
+
+/* ---------- Fake data shaped like DaemonStatus (src/daemon.rs:72) ---------- */
+const GiB = 1024 ** 3, MiB = 1024 ** 2;
+function T(id, name, total, frac, state, opts = {}) {
+  const finished = frac >= 1;
+  return { id, name, infohash: (Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2) + '0000000000').slice(0, 40),
+    output_folder: '~/ModelTorrent/' + name, meta: opts.meta || {},
+    verify: opts.verify || (finished ? 'pass' : null),
+    stats: { state, progress_bytes: Math.round(total * Math.min(frac, 1)), total_bytes: total, uploaded_bytes: opts.up || 0,
+      download_bps: 0, upload_bps: 0, live_peers: opts.peers || 0, seen_peers: (opts.peers || 0) * 3 + 4, finished, error: opts.error || null },
+    base: opts.base || 0, created: id };
+}
+const seed = () => [
+  T(0, 'Qwen2.5-7B-Instruct-GGUF-Q4_K_M', 4.68 * GiB, 1, 'live', { up: 31.2 * GiB, peers: 9, meta: { family: 'qwen', params: '7B', format: 'gguf', quant: 'Q4_K_M', license: 'Apache-2.0' } }),
+  T(1, 'Llama-3.1-8B-Instruct-safetensors', 16.1 * GiB, 0.62, 'live', { peers: 14, base: 38 * MiB, meta: { family: 'llama', params: '8B', format: 'safetensors', quant: 'BF16', license: 'Llama 3.1' } }),
+  T(2, 'gemma-3-12b-it-GGUF-Q8_0', 12.5 * GiB, 0.18, 'live', { peers: 6, base: 22 * MiB, meta: { family: 'gemma', params: '12B', format: 'gguf', quant: 'Q8_0', license: 'Gemma' } }),
+  T(3, 'Mistral-Small-24B-MLX-4bit', 13.3 * GiB, 0.41, 'paused', { meta: { family: 'mistral', params: '24B', format: 'safetensors', quant: 'MLX 4bit', license: 'Apache-2.0' } }),
+  T(4, 'whisper-large-v3-turbo-ONNX', 1.6 * GiB, 1, 'live', { up: 8.4 * GiB, peers: 4, meta: { family: 'whisper', params: '809M', format: 'onnx', quant: 'FP16', license: 'MIT' } }),
+  T(5, 'phi-4-mini-GGUF-Q4_0', 2.3 * GiB, 0.97, 'error', { error: 'SHA-256 mismatch: model-00001.gguf (expected 3f2a..9c, got 81d0..e4)', verify: 'fail', meta: { family: 'phi', params: '3.8B', format: 'gguf', quant: 'Q4_0', license: 'MIT' } }),
+  T(6, 'DeepSeek-R1-Distill-Qwen-14B-GGUF-Q5_K_M', 10.5 * GiB, 1, 'live', { up: 12.9 * GiB, peers: 7, meta: { family: 'deepseek', params: '14B', format: 'gguf', quant: 'Q5_K_M', license: 'MIT' } }),
+];
+const HUB = [
+  { id: 'qwen3-8b-gguf-q4_k_m', name: 'Qwen3-8B-GGUF-Q4_K_M', family: 'qwen', parameters: '8B', format: 'gguf', quantization: 'Q4_K_M', license: 'Apache-2.0', size_bytes: 5.0 * GiB, seeders: 42 },
+  { id: 'llama-3.2-3b-instruct-q8', name: 'Llama-3.2-3B-Instruct-Q8_0', family: 'llama', parameters: '3B', format: 'gguf', quantization: 'Q8_0', license: 'Llama 3.2', size_bytes: 3.4 * GiB, seeders: 31 },
+  { id: 'gpt-oss-20b-mxfp4', name: 'gpt-oss-20b-MXFP4', family: 'gpt-oss', parameters: '20B', format: 'safetensors', quantization: 'MXFP4', license: 'Apache-2.0', size_bytes: 12.8 * GiB, seeders: 18 },
+  { id: 'flux1-schnell-fp8', name: 'FLUX.1-schnell-FP8', family: 'flux', parameters: '12B', format: 'safetensors', quantization: 'FP8', license: 'Apache-2.0', size_bytes: 11.9 * GiB, seeders: 12 },
+  { id: 'smollm3-3b-mlx', name: 'SmolLM3-3B-MLX-4bit', family: 'smollm', parameters: '3B', format: 'safetensors', quantization: 'MLX 4bit', license: 'Apache-2.0', size_bytes: 1.7 * GiB, seeders: 9 },
+  { id: 'nomic-embed-v2-onnx', name: 'nomic-embed-text-v2-ONNX', family: 'nomic', parameters: '475M', format: 'onnx', quantization: 'FP32', license: 'Apache-2.0', size_bytes: 1.9 * GiB, seeders: 6 },
+];
+
+const S = {
+  running: true, emptyLib: false, hubOffline: false, dark: matchMedia('(prefers-color-scheme: dark)').matches, reduceT: false,
+  section: 'library', pop: false, win: true, query: '', sortBy: 'id', sortDir: 1, sel: 1, verifyAfter: true,
+  uptime: 3 * 86400 + 4 * 3600 + 17 * 60, torrents: seed(), down: Array(60).fill(0), up: Array(60).fill(0), lastErr: null,
+};
+const torrents = () => (S.emptyLib ? [] : S.torrents);
+
+/* ---------- Formatting (mirrors src/ui.rs format_bytes / format_speed) ---------- */
+function fb(b) { const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return i ? b.toFixed(b < 10 ? 2 : 1) + ' ' + u[i] : Math.round(b) + ' B'; }
+const fs = (b) => fb(b) + '/s';
+function eta(t) { const s = t.stats; if (s.finished) return '—'; if (!s.download_bps) return '∞'; let r = (s.total_bytes - s.progress_bytes) / s.download_bps; if (r < 60) return Math.ceil(r) + 's'; if (r < 3600) return Math.ceil(r / 60) + 'm'; return (r / 3600).toFixed(1) + 'h'; }
+const pct = (t) => (t.stats.total_bytes ? t.stats.progress_bytes / t.stats.total_bytes : 0);
+function dur(s) { const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + 'd ' : '') + h + 'h ' + m + 'm'; }
+const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+/* State badge: same mapping as the TUI's state_badge (src/tui.rs:460) */
+function badge(t) {
+  const s = t.stats;
+  if (s.error) return ['err', 'Error'];
+  if (s.state === 'paused') return ['paused', 'Paused'];
+  if (s.state === 'initializing') return ['init', 'Checking'];
+  if (s.finished) return ['seed', 'Seeding'];
+  if (s.download_bps > 0) return ['down', 'Downloading'];
+  return ['sync', 'Finding peers'];
+}
+function tagOf(name) { const l = name.toLowerCase(); if (l.includes('gguf')) return 'GGUF'; if (l.includes('fp8')) return 'FP8'; if (l.includes('mlx')) return 'MLX'; if (l.includes('onnx')) return 'ONNX'; if (l.includes('safetensors')) return 'SafeTensors'; return null; }
+
+/* ---------- Simulation tick (stands in for polling GET /v1/status) ---------- */
+function tick() {
+  S.uptime++;
+  let d = 0, u = 0;
+  for (const t of S.torrents) {
+    const s = t.stats;
+    if (s.state === 'paused' || s.error) { s.download_bps = 0; s.upload_bps = 0; s.live_peers = 0; continue; }
+    if (!s.finished) {
+      s.download_bps = Math.max(0, Math.round(t.base * (0.75 + Math.random() * 0.5)));
+      s.upload_bps = Math.round(s.download_bps * 0.08 * Math.random());
+      s.progress_bytes = Math.min(s.total_bytes, s.progress_bytes + s.download_bps);
+      if (s.progress_bytes >= s.total_bytes) { s.finished = true; s.download_bps = 0; t.verify = 'pass'; toast(t.name + ' finished and verified'); }
+    } else {
+      s.upload_bps = Math.random() < 0.25 ? 0 : Math.round((1 + Math.random() * 6) * MiB * (s.live_peers / 8));
+    }
+    s.uploaded_bytes += s.upload_bps;
+    d += s.download_bps; u += s.upload_bps;
+  }
+  if (!S.running || S.emptyLib) { d = 0; u = 0; }
+  S.down.push(d); S.down.shift(); S.up.push(u); S.up.shift();
+  renderStatusItem();
+  if (S.pop) renderPopover();
+  if (['transfers', 'seeding', 'library'].includes(S.section)) renderContent();
+  renderSidebar();
+}
+
+/* ---------- Render: status item ---------- */
+const $ = (id) => document.getElementById(id);
+function totals() { const ts = torrents(); return { d: ts.reduce((a, t) => a + t.stats.download_bps, 0), u: ts.reduce((a, t) => a + t.stats.upload_bps, 0) }; }
+function renderStatusItem() {
+  const el = $('statusItem'), { d, u } = totals();
+  el.className = 'si app' + (S.pop ? ' active' : '') + (!S.running ? ' off' : d > 0 ? ' down' : '');
+  el.innerHTML = `<span class="glyph">${S.running ? I.app : I.appOff}</span>` +
+    (S.running && (d || u) ? `<span class="rate">${fs(d).replace('/s', '')} ↓<br>${fs(u).replace('/s', '')} ↑</span>` : '');
+}
+
+function spark(dn, up, w = 320, h = 38) {
+  const max = Math.max(1, ...dn, ...up);
+  const pts = (arr) => arr.map((v, i) => `${(i / (arr.length - 1) * w).toFixed(1)},${(h - 2 - v / max * (h - 4)).toFixed(1)}`).join(' ');
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a84ff" stop-opacity=".3"/><stop offset="1" stop-color="#0a84ff" stop-opacity="0"/></linearGradient></defs>
+    <polygon points="0,${h} ${pts(dn)} ${w},${h}" fill="url(#sg)"/>
+    <polyline points="${pts(dn)}" fill="none" stroke="#0a84ff" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+    <polyline points="${pts(up)}" fill="none" stroke="#30d158" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+/* ---------- Render: popover ---------- */
+function renderPopover() {
+  const p = $('popover');
+  if (!S.running) {
+    p.innerHTML = `<div class="pop-head"><span class="dot off"></span><span class="title">ModelTorrent</span><span class="muted" style="margin-left:auto">Not running</span></div>
+      <div class="card empty"><div class="big">${I.appOff}</div><h3>The daemon is not running</h3>
+      <p>Nothing is downloading or seeding. Could not reach <span class="mono">127.0.0.1:7878</span>.<br><span class="faint">connection refused</span></p>
+      <button class="gbtn prominent" data-act="start">${I.power}Start Daemon</button></div>
+      <div class="actions" style="grid-template-columns:1fr 1fr"><button class="gbtn" data-act="open">${I.window}Open Window</button><button class="gbtn" data-act="settings">${I.settings}Settings</button></div>`;
+    return;
+  }
+  const ts = torrents(), { d, u } = totals();
+  const live = ts.reduce((a, t) => a + t.stats.live_peers, 0), seen = ts.reduce((a, t) => a + t.stats.seen_peers, 0);
+  const seeding = ts.filter((t) => t.stats.finished && !t.stats.error).length;
+  const active = ts.filter((t) => !t.stats.finished || t.stats.error).sort((a, b) => b.created - a.created);
+  const allPaused = active.length && active.every((t) => t.stats.state === 'paused' || t.stats.error);
+  p.innerHTML = `<div class="pop-head"><span class="dot ok"></span><span class="title">ModelTorrent</span><span class="muted" style="margin-left:auto">Up ${dur(S.uptime)}</span></div>
+    <div class="card"><div class="rates">
+      <div><div class="rate-lbl" style="color:var(--accent)">${I.down} Download</div><div class="rate-big">${fs(d)}</div></div>
+      <div><div class="rate-lbl" style="color:var(--green)">${I.up} Upload</div><div class="rate-big">${fs(u)}</div></div></div>
+      ${spark(S.down, S.up)}
+      <div class="pop-sub"><span>${live} peers live · ${seen} seen</span><span>${ts.length} models · ${seeding} seeding</span></div></div>
+    <div class="sec-lbl"><span>Active transfers</span><span>${active.length}</span></div>
+    <div class="card" style="padding:2px">${active.length ? active.slice(0, 4).map(xferRow).join('') :
+      `<div class="empty" style="padding:16px"><p style="margin:0">${ts.length ? 'Nothing downloading. ' + seeding + ' models seeding.' : 'No models yet. Add a magnet link to start.'}</p></div>`}
+      ${active.length > 4 ? `<div class="xfer"><a class="muted" data-act="open-transfers">Show all ${active.length} in window</a></div>` : ''}</div>
+    <div class="actions">
+      <button class="gbtn" data-act="pauseall" ${active.length ? '' : 'disabled'}>${allPaused ? I.play : I.pause}${allPaused ? 'Resume All' : 'Pause All'}</button>
+      <button class="gbtn" data-act="open">${I.window}Open Window</button>
+      <button class="gbtn" data-act="add">${I.magnet}Add Magnet</button></div>`;
+}
+function xferRow(t) {
+  const [cls, label] = badge(t), s = t.stats, paused = s.state === 'paused';
+  const meta = s.error ? `<span style="color:var(--red)">${esc(label)} · verify failed</span>` :
+    paused ? `Paused · ${(pct(t) * 100).toFixed(1)}%` :
+    `${(pct(t) * 100).toFixed(1)}% · ${fs(s.download_bps)} · ${eta(t)} left`;
+  const bar = cls === 'err' ? 'err' : paused ? 'paused' : '';
+  return `<div class="xfer"><div class="nm" title="${esc(t.name)}">${esc(t.name)}</div>
+    ${s.error ? '' : `<button class="gbtn sm icon" data-act="toggle" data-id="${t.id}" aria-label="${paused ? 'Resume' : 'Pause'} ${esc(t.name)}">${paused ? I.play : I.pause}</button>`}
+    <div class="bar ${bar}"><i style="width:${(pct(t) * 100).toFixed(2)}%"></i></div><div class="meta">${meta}</div></div>`;
+}
+
+/* ---------- Render: window ---------- */
+const SECTIONS = [
+  ['library', 'Library', I.library], ['transfers', 'Transfers', I.transfers], ['discover', 'Discover', I.discover],
+  ['seeding', 'Seeding', I.seeding], ['settings', 'Settings', I.settings],
+];
+function renderSidebar() {
+  const ts = torrents();
+  const counts = { library: ts.length, transfers: ts.filter((t) => !t.stats.finished || t.stats.error).length, seeding: ts.filter((t) => t.stats.finished && !t.stats.error).length };
+  $('sidebar').innerHTML = `<div class="side-lbl">ModelTorrent</div>` + SECTIONS.map(([k, n, ic]) =>
+    `<div class="nav ${S.section === k ? 'on' : ''}" data-nav="${k}" role="button" tabindex="0">${ic}${n}${S.running && counts[k] ? `<span class="badge">${counts[k]}</span>` : ''}</div>`).join('') +
+    `<div class="side-foot"><span class="dot ${S.running ? 'ok' : 'off'}"></span>${S.running ? 'Daemon running · :51413' : 'Daemon not running'}</div>`;
+}
+function setSection(k) { S.section = k; S.query = ''; $('search').value = ''; renderSidebar(); renderContent(); $('content').scrollTop = 0; }
+function match(t) { const q = S.query.trim().toLowerCase(); return !q || [t.name, t.infohash, t.stats.state, t.family || '', t.id].join(' ').toLowerCase().includes(q); }
+
+function renderContent() {
+  const c = $('content'), titles = { library: 'Library', transfers: 'Transfers', discover: 'Discover', seeding: 'Seeding', settings: 'Settings' };
+  $('secTitle').textContent = titles[S.section];
+  const ts = torrents();
+  $('secSub').textContent = S.running ? { library: fb(ts.reduce((a, t) => a + t.stats.progress_bytes, 0)) + ' on disk', transfers: '', discover: S.hubOffline ? '' : 'hub.modeltorrent.example', seeding: '', settings: '' }[S.section] : '';
+  $('secActions').innerHTML = S.section === 'library' && S.running ? `<button class="gbtn" data-act="rescan" title="POST /v1/torrents/rescan">${I.refresh}Rescan</button>` :
+    S.section === 'transfers' && S.running ? `<div class="group"><button class="gbtn" data-act="pauseall">${I.pause}Pause All</button><button class="gbtn" data-act="resumeall">${I.play}Resume All</button></div>` : '';
+  const scroll = c.scrollTop;
+  if (!S.running && S.section !== 'settings') {
+    c.innerHTML = `<div class="empty" style="padding-top:110px"><div class="big" style="width:64px;height:64px">${I.appOff}</div>
+      <h3>The ModelTorrent daemon is not running</h3>
+      <p>The app talks to the daemon on <span class="mono">127.0.0.1:7878</span>. Start it to see your models and transfers.<br><span class="faint">Last error: connection refused</span></p>
+      <button class="gbtn prominent" data-act="start">${I.power}Start Daemon</button></div>`;
+    return;
+  }
+  c.innerHTML = ({ library: viewLibrary, transfers: viewTransfers, discover: viewDiscover, seeding: viewSeeding, settings: viewSettings })[S.section]();
+  c.scrollTop = scroll;
+}
+
+function emptyLib() {
+  return `<div class="empty" style="padding-top:90px"><div class="big" style="width:60px;height:60px">${I.library}</div><h3>No models yet</h3>
+    <p>Models you download or copy into <span class="mono">~/ModelTorrent</span> appear here and seed automatically.</p>
+    <div style="display:flex;gap:8px;justify-content:center"><button class="gbtn prominent" data-act="add">${I.magnet}Add Model</button><button class="gbtn" data-nav="discover">${I.discover}Discover</button><button class="gbtn" data-act="rescan">${I.refresh}Rescan Folder</button></div></div>`;
+}
+function viewLibrary() {
+  const ts = torrents().filter(match);
+  if (!torrents().length) return emptyLib();
+  if (!ts.length) return `<div class="empty muted">No models match “${esc(S.query)}”.</div>`;
+  return `<div class="grid">${ts.map((t) => {
+    const [cls, label] = badge(t), m = t.meta;
+    const v = t.verify === 'fail' ? `<span class="pill err">${I.warn.replace('<svg', '<svg width="11" height="11"')} Verify failed</span>` : t.verify === 'pass' ? `<span class="pill seed">Verified</span>` : '';
+    return `<div class="mcard"><div class="row2"><span class="pill ${cls}">${label}</span>${v}</div>
+      <h4 title="${esc(t.name)}">${esc(t.name)}</h4>
+      <div class="tags">${[m.family, m.params, (m.format || '').toUpperCase(), m.quant, m.license].filter(Boolean).map((x) => `<span class="tag">${esc(x)}</span>`).join('')}</div>
+      ${t.stats.finished ? '' : `<div class="bar ${cls === 'paused' ? 'paused' : cls === 'err' ? 'err' : ''}"><i style="width:${(pct(t) * 100).toFixed(2)}%"></i></div>`}
+      <div class="row2"><span>${fb(t.stats.total_bytes)}</span><span>${t.stats.finished ? '↑ ' + fb(t.stats.uploaded_bytes) + ' shared' : (pct(t) * 100).toFixed(1) + '%'}</span></div>
+      <div class="acts"><button class="gbtn sm" data-act="reveal" data-id="${t.id}">${I.folder}Reveal</button><button class="gbtn sm" data-act="copypath" data-id="${t.id}">${I.copy}Copy Path</button>
+      <button class="gbtn sm" data-act="verify" data-id="${t.id}" ${t.stats.finished || t.verify === 'fail' ? '' : 'disabled style="opacity:.45"'}>${I.check}Verify</button></div></div>`;
+  }).join('')}</div>`;
+}
+function sortVal(t) { return { id: t.id, name: t.name.toLowerCase(), progress: pct(t), down: t.stats.download_bps, up: t.stats.upload_bps, peers: t.stats.live_peers }[S.sortBy]; }
+function viewTransfers() {
+  if (!torrents().length) return emptyLib();
+  const ts = torrents().filter(match).sort((a, b) => (sortVal(a) > sortVal(b) ? 1 : -1) * S.sortDir);
+  const th = (k, n, cls = '') => `<th class="sortable ${cls}" data-sort="${k}">${n} ${S.sortBy === k ? `<span class="arrow">${S.sortDir > 0 ? '▲' : '▼'}</span>` : ''}</th>`;
+  const sel = torrents().find((t) => t.id === S.sel) || ts[0];
+  return `<table><thead><tr>${th('id', '#')}<th>State</th>${th('name', 'Model')}${th('progress', 'Progress')}<th class="num">Size</th>${th('down', '↓ Down', 'num')}${th('up', '↑ Up', 'num')}${th('peers', 'Peers', 'num')}<th class="num">ETA</th><th></th></tr></thead><tbody>
+    ${ts.map((t) => { const [cls, label] = badge(t), s = t.stats, tag = tagOf(t.name), paused = s.state === 'paused';
+      return `<tr class="row ${sel && sel.id === t.id ? 'sel' : ''}" data-sel="${t.id}"><td class="faint">${t.id}</td><td><span class="pill ${cls}">${label}</span></td><td class="name" title="${esc(t.name)}">${tag ? `<span class="tag">${tag}</span> ` : ''}${esc(t.name)}</td><td><span class="bar ${cls === 'seed' ? 'seed' : cls === 'paused' ? 'paused' : cls === 'err' ? 'err' : ''}"><i style="width:${(pct(t) * 100).toFixed(2)}%"></i></span>${(pct(t) * 100).toFixed(1)}%</td>
+      <td class="num">${fb(s.total_bytes)}</td><td class="num">${s.download_bps ? fs(s.download_bps) : '—'}</td><td class="num">${s.upload_bps ? fs(s.upload_bps) : '—'}</td><td class="num">${s.live_peers}/${s.seen_peers}</td><td class="num">${eta(t)}</td>
+      <td>${s.error ? '' : `<button class="gbtn sm icon" data-act="toggle" data-id="${t.id}" aria-label="${paused ? 'Resume' : 'Pause'}">${paused ? I.play : I.pause}</button>`}</td></tr>`; }).join('')}
+    </tbody></table>${ts.length ? '' : `<div class="empty muted">No transfers match “${esc(S.query)}”.</div>`}
+    ${sel ? inspector(sel) : ''}`;
+}
+function inspector(t) {
+  const s = t.stats, ratio = s.progress_bytes ? s.uploaded_bytes / s.progress_bytes : 0;
+  return `<div class="inspector"><div class="mcard"><h4>${esc(t.name)}</h4><dl class="kv">
+    <dt>Hash</dt><dd class="mono">${t.infohash}</dd><dt>Folder</dt><dd class="mono">${esc(t.output_folder)}</dd>
+    <dt>Data</dt><dd>${fb(s.progress_bytes)} of ${fb(s.total_bytes)} (${(pct(t) * 100).toFixed(1)}%)</dd>
+    <dt>Uploaded</dt><dd>${fb(s.uploaded_bytes)} · ratio ${ratio.toFixed(2)}</dd>
+    <dt>Peers</dt><dd>${s.live_peers} live / ${s.seen_peers} seen</dd>
+    ${s.error ? `<dt style="color:var(--red)">Error</dt><dd class="errtxt">${esc(s.error)}</dd>` : ''}</dl></div>
+    <div class="mcard"><div class="row2"><span>Download, last 60 s</span><span>${fs(s.download_bps)}</span></div>${spark(S.down.map((v) => (s.download_bps ? v * (s.download_bps / Math.max(1, totals().d)) : 0)), S.up.map(() => 0), 300, 60)}
+    <div class="acts">${s.error ? `<button class="gbtn sm" data-act="verify" data-id="${t.id}">${I.check}Re-verify</button>` : `<button class="gbtn sm" data-act="toggle" data-id="${t.id}">${s.state === 'paused' ? I.play + 'Resume' : I.pause + 'Pause'}</button>`}
+    <button class="gbtn sm" data-act="reveal" data-id="${t.id}">${I.folder}Reveal</button><button class="gbtn sm" data-act="copymag" data-id="${t.id}">${I.magnet}Copy Magnet</button></div></div></div>`;
+}
+function viewDiscover() {
+  if (S.hubOffline) return `<div class="banner err">${I.warn}<div><b>Can't reach the hub at hub.modeltorrent.example.</b> <span class="muted">Your Library and Transfers still work. Downloads by magnet link still work.</span></div><span style="flex:1"></span><button class="gbtn sm" data-act="retryhub">${I.refresh}Retry</button></div>
+    <div class="empty" style="padding-top:60px"><div class="big" style="width:56px;height:56px">${I.discover}</div><h3>Discover is offline</h3><p>Check the hub URL in Settings, or paste a magnet link with Add.</p><button class="gbtn" data-nav="settings">${I.settings}Open Settings</button></div>`;
+  const have = new Set(S.torrents.map((t) => t.name));
+  const q = S.query.trim().toLowerCase();
+  const rows = HUB.filter((m) => !q || Object.values(m).join(' ').toLowerCase().includes(q));
+  return `<table><thead><tr><th>Model</th><th>Family</th><th>Params</th><th>Format</th><th>Quant</th><th>License</th><th class="num">Size</th><th class="num">Seeders</th><th></th></tr></thead><tbody>
+    ${rows.map((m) => `<tr class="row"><td class="name">${esc(m.name)}</td><td>${m.family}</td><td>${m.parameters}</td><td><span class="tag">${m.format.toUpperCase()}</span></td><td>${m.quantization}</td><td class="muted">${m.license}</td><td class="num">${fb(m.size_bytes)}</td><td class="num">${m.seeders}</td>
+    <td>${have.has(m.name) ? '<span class="muted">In Library</span>' : `<button class="gbtn sm prominent" data-act="get" data-hub="${m.id}">Get</button>`}</td></tr>`).join('')}</tbody></table>
+    ${rows.length ? '' : `<div class="empty muted">No hub models match “${esc(S.query)}”.</div>`}`;
+}
+function viewSeeding() {
+  if (!torrents().length) return emptyLib();
+  const seeds = torrents().filter((t) => t.stats.finished && !t.stats.error && match(t));
+  const up = torrents().reduce((a, t) => a + t.stats.uploaded_bytes, 0), done = torrents().reduce((a, t) => a + t.stats.progress_bytes, 0);
+  const max = Math.max(1, ...seeds.map((t) => t.stats.uploaded_bytes)), { u } = totals();
+  return `<div class="kpis"><div class="kpi"><div class="l">Uploaded, all time</div><div class="v">${fb(up)}</div></div>
+    <div class="kpi"><div class="l">Share ratio</div><div class="v">${(up / Math.max(1, done)).toFixed(2)}</div></div>
+    <div class="kpi"><div class="l">Upload now</div><div class="v" style="color:var(--green)">${fs(u)}</div></div>
+    <div class="kpi"><div class="l">Hub announce</div><div class="v" style="font-size:15px;padding-top:6px">${S.hubOffline ? '<span style="color:var(--red)">Unreachable</span>' : '<span style="color:var(--green)">Announcing</span>'}</div></div></div>
+    <table><thead><tr><th>Model</th><th>Uploaded</th><th class="num">Ratio</th><th class="num">↑ Now</th><th class="num">Peers</th></tr></thead><tbody>
+    ${seeds.sort((a, b) => b.stats.uploaded_bytes - a.stats.uploaded_bytes).map((t) => `<tr class="row"><td class="name">${esc(t.name)}</td><td style="width:34%"><div style="display:flex;gap:8px;align-items:center"><div class="hbar" style="flex:1"><i style="width:${(t.stats.uploaded_bytes / max * 100).toFixed(1)}%"></i></div><span style="width:72px;text-align:right">${fb(t.stats.uploaded_bytes)}</span></div></td>
+    <td class="num">${(t.stats.uploaded_bytes / t.stats.total_bytes).toFixed(2)}</td><td class="num">${t.stats.upload_bps ? fs(t.stats.upload_bps) : '—'}</td><td class="num">${t.stats.live_peers}</td></tr>`).join('')}</tbody></table>`;
+}
+function viewSettings() {
+  const sw = (on, act) => `<button class="switch ${on ? 'on' : ''}" data-act="${act || 'sw'}"></button>`;
+  return `<div class="form">
+    <h5 class="fgroup-t" style="margin:0 4px 6px;font-size:12px;color:var(--text2)">General</h5><div class="fgroup">
+      <div class="frow"><label>Open at login</label>${sw(true)}</div>
+      <div class="frow"><label>Show transfer speed in menu bar</label>${sw(true)}</div>
+      <div class="frow"><label>Notify when a download finishes or fails to verify</label>${sw(true)}</div></div>
+    <h5 style="margin:0 4px 6px;font-size:12px;color:var(--text2)">Storage and network</h5><div class="fgroup">
+      <div class="frow"><label>Models folder</label><input type="text" value="~/ModelTorrent"><button class="gbtn sm">Choose…</button></div>
+      <div class="frow"><label>Discovery hub</label><input type="text" value="https://hub.modeltorrent.example"></div>
+      <div class="frow"><label>Download limit</label><input type="text" value="Unlimited" style="width:140px"></div>
+      <div class="frow"><label>Upload limit</label><input type="text" value="20 MiB/s" style="width:140px"></div>
+      <div class="frow"><label>Seed everything in the models folder</label>${sw(true)}</div>
+      <div class="frow muted" style="font-size:12px">Changes are written with <span class="mono">modeltorrent config set</span> and need a daemon restart. <button class="gbtn sm" style="margin-left:auto" data-act="restart">Restart Daemon</button></div></div>
+    <h5 style="margin:0 4px 6px;font-size:12px;color:var(--text2)">Daemon</h5><div class="fgroup">
+      <div class="frow"><label>Status</label><span><span class="dot ${S.running ? 'ok' : 'off'}"></span>&nbsp; ${S.running ? 'Running · up ' + dur(S.uptime) : 'Not running'}</span>
+        <button class="gbtn sm" data-act="${S.running ? 'stop' : 'start'}">${S.running ? 'Stop' : 'Start'}</button></div>
+      <div class="frow"><label>Control API</label><span class="mono">127.0.0.1:7878</span></div>
+      <div class="frow"><label>BitTorrent port</label><span class="mono">${S.running ? '51413' : '—'}</span></div></div>
+    <h5 style="margin:0 4px 6px;font-size:12px;color:var(--text2)">Agents (MCP)</h5><div class="fgroup"><div class="frow" style="display:block">
+      <div class="muted" style="margin-bottom:8px">Add this to Claude Code, Cursor or another MCP client so agents can search, download and verify models.</div>
+      <pre class="snip">{
+  "mcpServers": {
+    "modeltorrent": { "command": "modeltorrent", "args": ["mcp", "serve"] }
+  }
+}</pre><div style="margin-top:8px"><button class="gbtn sm" data-act="copymcp">${I.copy}Copy</button></div></div></div></div>`;
+}
+
+/* ---------- Toast ---------- */
+let toastT;
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.add('hidden'), 2600); }
+
+/* ---------- Actions ---------- */
+function setPop(open) {
+  S.pop = open; const p = $('popover'), r = $('statusItem').getBoundingClientRect();
+  p.style.left = Math.max(8, Math.min(innerWidth - 364, r.left + r.width / 2 - 178)) + 'px';
+  if (open) renderPopover(); p.classList.toggle('hidden', !open); renderStatusItem();
+}
+function setWin(open) { S.win = open; $('window').classList.toggle('hidden', !open); }
+function openAdd(prefill = '') { $('scrim').classList.remove('hidden'); $('addInput').value = prefill; $('verifySw').classList.toggle('on', S.verifyAfter); setTimeout(() => $('addInput').focus(), 30); }
+function addTorrent(src, meta) {
+  if (!S.running) { toast('Start the daemon first'); return; }
+  src = src.trim(); if (!src) { toast('Paste a magnet link or model ID'); return; }
+  let name = meta ? meta.name : (src.match(/dn=([^&]+)/) || [])[1];
+  name = name ? decodeURIComponent(name.replace(/\+/g, ' ')) : src.startsWith('magnet:') ? 'torrent-' + src.slice(20, 30) : src;
+  const id = Math.max(-1, ...S.torrents.map((t) => t.id)) + 1;
+  const t = T(id, name, meta ? meta.size_bytes : (2 + Math.random() * 8) * GiB, 0, 'live', { peers: meta ? Math.min(meta.seeders, 20) : 5, base: (20 + Math.random() * 40) * MiB,
+    meta: meta ? { family: meta.family, params: meta.parameters, format: meta.format, quant: meta.quantization, license: meta.license } : {} });
+  S.torrents.push(t); S.emptyLib = false; syncProto(); S.sel = id;
+  toast('Added ' + name); renderContent(); renderSidebar(); if (S.pop) renderPopover();
+}
+function setRunning(on) { S.running = on; syncProto(); renderAll(); toast(on ? 'Daemon started' : 'Daemon stopped'); }
+function renderAll() { renderStatusItem(); renderSidebar(); renderContent(); if (S.pop) renderPopover(); }
+
+document.addEventListener('click', (e) => {
+  const nav = e.target.closest('[data-nav]');
+  if (nav) { setSection(nav.dataset.nav); return; }
+  const srt = e.target.closest('[data-sort]');
+  if (srt) { const k = srt.dataset.sort; S.sortDir = S.sortBy === k ? -S.sortDir : 1; S.sortBy = k; renderContent(); return; }
+  const a = e.target.closest('[data-act]');
+  if (a) {
+    const id = +a.dataset.id, t = S.torrents.find((x) => x.id === id);
+    switch (a.dataset.act) {
+      case 'toggle': t.stats.state = t.stats.state === 'paused' ? 'live' : 'paused'; toast((t.stats.state === 'paused' ? 'Paused ' : 'Resumed ') + t.name); break;
+      case 'pauseall': { const act = torrents().filter((x) => !x.stats.finished && !x.stats.error); const pauseNow = e.target.closest('.popover') ? !act.every((x) => x.stats.state === 'paused') : true;
+        act.forEach((x) => (x.stats.state = pauseNow ? 'paused' : 'live')); toast(pauseNow ? `Paused ${act.length} transfers` : `Resumed ${act.length} transfers`); break; }
+      case 'resumeall': torrents().filter((x) => x.stats.state === 'paused').forEach((x) => (x.stats.state = 'live')); toast('Resumed all transfers'); break;
+      case 'open': setWin(true); setPop(false); return;
+      case 'open-transfers': setWin(true); setPop(false); setSection('transfers'); return;
+      case 'settings': setWin(true); setPop(false); setSection('settings'); return;
+      case 'add': setPop(false); openAdd(''); return;
+      case 'start': setRunning(true); return;
+      case 'stop': setRunning(false); return;
+      case 'restart': toast('Daemon restarted'); S.uptime = 0; break;
+      case 'rescan': toast(S.emptyLib ? 'Rescan found nothing new in ~/ModelTorrent' : 'Rescan: nothing new (7 models seeding)'); break;
+      case 'reveal': toast('Revealed ' + t.output_folder + ' in Finder'); return;
+      case 'copypath': toast('Copied ' + t.output_folder + '/' + t.name.toLowerCase() + '.gguf'); return;
+      case 'copymag': toast('Copied magnet link'); return;
+      case 'copymcp': toast('Copied MCP config'); return;
+      case 'verify': toast('Verifying ' + t.name + '…'); setTimeout(() => {
+        if (t.verify === 'fail') { toast('Verify failed: 1 checksum mismatch in ' + t.name); } else { t.verify = 'pass'; toast(t.name + ' verified: all files match'); } renderContent(); }, 1200); return;
+      case 'get': addTorrent(a.dataset.hub, HUB.find((m) => m.id === a.dataset.hub)); return;
+      case 'retryhub': toast('Hub still unreachable'); return;
+      case 'sw': a.classList.toggle('on'); return;
+    }
+    renderAll(); return;
+  }
+  const row = e.target.closest('[data-sel]');
+  if (row) { S.sel = +row.dataset.sel; renderContent(); return; }
+  if (e.target.closest('#statusItem')) { setPop(!S.pop); return; }
+  if (S.pop && !e.target.closest('#popover')) setPop(false);
+});
+$('closeWin').onclick = (e) => { e.stopPropagation(); setWin(false); toast('Window closed. Reopen it from the menu bar item.'); };
+$('addBtn').onclick = () => openAdd('');
+$('addCancel').onclick = () => $('scrim').classList.add('hidden');
+$('verifySw').onclick = () => { S.verifyAfter = !S.verifyAfter; $('verifySw').classList.toggle('on', S.verifyAfter); };
+$('addGo').onclick = () => { $('scrim').classList.add('hidden'); addTorrent($('addInput').value); };
+$('addInput').onkeydown = (e) => { if (e.key === 'Enter') $('addGo').click(); };
+$('scrim').onclick = (e) => { if (e.target.id === 'scrim') $('scrim').classList.add('hidden'); };
+$('search').oninput = (e) => { S.query = e.target.value; renderContent(); };
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { setPop(false); $('scrim').classList.add('hidden'); }
+  if (e.key === 'Enter' && e.target.dataset && e.target.dataset.nav) setSection(e.target.dataset.nav);
+});
+
+/* Prototype controls */
+function syncProto() { document.querySelectorAll('#proto [data-t]').forEach((b) => b.classList.toggle('on', !!S[b.dataset.t])); document.documentElement.classList.toggle('dark', S.dark); document.documentElement.classList.toggle('reduce-t', S.reduceT); }
+document.querySelectorAll('#proto [data-t]').forEach((b) => b.onclick = (e) => {
+  e.stopPropagation(); const k = b.dataset.t; S[k] = !S[k]; syncProto();
+  if (k === 'running') toast(S.running ? 'Daemon started' : 'Daemon stopped');
+  renderAll();
+});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (m) => { S.dark = m.matches; syncProto(); });
+
+function clock() { $('clock').textContent = new Date().toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).replace(/,/g, ''); }
+// Warm up the sparkline so the first frame isn't flat
+for (let i = 0; i < 60; i++) tick();
+syncProto(); clock(); renderAll(); setInterval(tick, 1000); setInterval(clock, 15000);
+// Deep links for review screenshots, e.g. #transfers,off,hub-offline,empty,dark,nopop
+const H = location.hash.slice(1).split(',');
+if (H.includes('off')) S.running = false;
+if (H.includes('empty')) S.emptyLib = true;
+if (H.includes('hub-offline')) S.hubOffline = true;
+if (H.includes('dark')) S.dark = true;
+const sec = H.find((h) => SECTIONS.some(([k]) => k === h));
+syncProto(); if (sec) setSection(sec); renderAll();
+// Start with the popover open so both surfaces are visible on load
+if (!H.includes('nopop')) setPop(true);
+</script>
+</body>
+</html>

@@ -125,10 +125,47 @@ final class ModelTests: XCTestCase {
 
         try Data().write(to: dir.appending(path: "model-00002-of-00002.gguf"))
         try Data().write(to: dir.appending(path: "model-00001-of-00002.gguf"))
-        let w = Integrations.scan(dir.path)
-        XCTAssertTrue(try XCTUnwrap(w.gguf).hasSuffix("model-00001-of-00002.gguf"))
+        let w = Integrations.scan(dir.path, name: "anything")
+        XCTAssertTrue(try XCTUnwrap(w.gguf).hasSuffix("model-00001-of-00002.gguf"), "later shards don't count")
         XCTAssertFalse(w.hasSafetensors)
-        XCTAssertEqual(DaemonStore.llamaCommand("/a b/m.gguf"), #"llama-cli -m "/a b/m.gguf""#)
+    }
+
+    func testLlamaCommandIsSingleQuoted() {
+        XCTAssertEqual(DaemonStore.llamaCommand("/a b/m.gguf"), "llama-cli -m '/a b/m.gguf'")
+        // $() and backticks stay literal inside single quotes; a ' closes, escapes and reopens.
+        XCTAssertEqual(DaemonStore.llamaCommand("/m/$(rm -rf ~)`x`.gguf"), "llama-cli -m '/m/$(rm -rf ~)`x`.gguf'")
+        XCTAssertEqual(DaemonStore.llamaCommand("/m/it's.gguf"), #"llama-cli -m '/m/it'\''s.gguf'"#)
+    }
+
+    func testGGUFSelection() {
+        let quants = ["/m/Qwen-7B-Q8_0.gguf", "/m/Qwen-7B-Q4_K_M.gguf", "/m/sub/aaa.gguf"]
+        XCTAssertEqual(Integrations.pickGGUF(quants, name: "Qwen-7B-Q4_K_M"), "/m/Qwen-7B-Q4_K_M.gguf", "matches the torrent name, not the alphabetically first")
+        XCTAssertNil(Integrations.pickGGUF(quants, name: "Qwen-7B"), "ambiguous: hide the action")
+        XCTAssertEqual(Integrations.pickGGUF(["/m/only.gguf"], name: "other"), "/m/only.gguf")
+        XCTAssertNil(Integrations.pickGGUF([], name: "x"))
+        let split = ["/m/big-00002-of-00003.gguf", "/m/big-00001-of-00003.gguf", "/m/big-00003-of-00003.gguf"]
+        XCTAssertEqual(Integrations.pickGGUF(split, name: "unrelated"), "/m/big-00001-of-00003.gguf")
+        XCTAssertEqual(Integrations.pickGGUF(["/m/a-Q4.gguf", "/m/llama-3-8b-Q4.gguf"], name: "Llama 3 8B"), "/m/llama-3-8b-Q4.gguf")
+    }
+
+    @MainActor func testTokenCacheIsPerNode() {
+        let a = UUID(), b = UUID()
+        var c = TokenCache()
+        c.store("token-b", for: b, selected: b)
+        c.store("token-a", for: a, selected: b)   // A's read finished after the switch to B
+        XCTAssertEqual(c.token(for: b), .some("token-b"))
+        XCTAssertTrue(c.token(for: a) == nil, "a late read for another node is dropped")
+        c.store(nil, for: a, selected: a)
+        XCTAssertEqual(c.token(for: a), .some(nil), "no token is cached as no token, not as unread")
+        XCTAssertEqual(c.token(for: b), .some("token-b"))
+    }
+
+    func testLocalTokenOnlyForLoopback() {
+        XCTAssertTrue(Node.isLoopback(URL(string: "http://127.0.0.1:7878")))
+        XCTAssertTrue(Node.isLoopback(URL(string: "http://localhost:7878")))
+        XCTAssertTrue(Node.isLoopback(URL(string: "http://[::1]:7878")))
+        XCTAssertFalse(Node.isLoopback(URL(string: "http://10.0.0.5:7878")))
+        XCTAssertFalse(Node.isLoopback(URL(string: "http://127.0.0.1.evil.com:7878")))
     }
 
     func testSSHArgumentsAndFreePort() throws {
@@ -136,11 +173,15 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(t.problem)
         XCTAssertEqual(t.tunnelArguments(localPort: 50001), [
             "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+            "-o", "GatewayPorts=no", "-o", "ForkAfterAuthentication=no",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "/k/id key", "-p", "2222",
-            "-L", "50001:127.0.0.1:7979", "agent@studio"])
+            "-L", "127.0.0.1:50001:127.0.0.1:7979", "--", "agent@studio"])
         let alias = SSHTarget(host: "mac-studio")
-        XCTAssertEqual(alias.tunnelArguments(localPort: 1).suffix(3), ["-L", "1:127.0.0.1:7878", "mac-studio"])
+        XCTAssertEqual(alias.tunnelArguments(localPort: 1).suffix(4), ["-L", "127.0.0.1:1:127.0.0.1:7878", "--", "mac-studio"])
+        XCTAssertEqual(Array(alias.startDaemonArguments.suffix(3).prefix(2)), ["--", "mac-studio"])
+        XCTAssertEqual(Array(RemoteDaemon.tokenArguments(alias).suffix(3).prefix(2)), ["--", "mac-studio"])
         XCTAssertNotNil(SSHTarget(host: "-oProxyCommand=x").problem, "no option injection through the host")
+        XCTAssertNotNil(SSHTarget(host: "h", user: "-oProxyCommand=x").problem)
         XCTAssertNotNil(SSHTarget(host: "a b").problem)
         XCTAssertNotNil(SSHTarget(host: "h", user: "x;rm").problem)
 
@@ -149,7 +190,10 @@ final class ModelTests: XCTestCase {
     }
 
     func testOllamaHelpers() {
-        XCTAssertEqual(Integrations.modelfile(gguf: "/m/a b.gguf"), "FROM /m/a b.gguf\n")
+        XCTAssertEqual(try? Integrations.modelfile(gguf: "/m/a b.gguf"), "FROM /m/a b.gguf\n")
+        XCTAssertThrowsError(try Integrations.modelfile(gguf: "/m/a.gguf\nSYSTEM evil"))
+        XCTAssertThrowsError(try Integrations.modelfile(gguf: "/m/a.gguf\rx"))
+        XCTAssertThrowsError(try Integrations.modelfile(gguf: "/m/a.gguf\r\nx"))
         XCTAssertEqual(Integrations.modelName("Qwen2.5-7B-Instruct-GGUF-Q4_K_M"), "qwen2.5-7b-instruct-gguf-q4_k_m")
         XCTAssertEqual(Integrations.modelName("  Llama 3 (8B)!! "), "llama-3-8b")
         XCTAssertEqual(Integrations.modelName("模型"), "model")

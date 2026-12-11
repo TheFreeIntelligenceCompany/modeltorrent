@@ -31,15 +31,17 @@ struct SSHTarget: Codable, Hashable, Sendable {
         return a
     }
 
-    /// `ssh -N … -L <local>:127.0.0.1:<remote> user@host`, as an argument array (no shell).
+    /// `ssh -N … -L 127.0.0.1:<local>:127.0.0.1:<remote> -- user@host`, as an argument array (no shell).
+    /// The forward listens on loopback only; no -f, so ssh stays our child.
     func tunnelArguments(localPort: Int) -> [String] {
-        ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15"] + commonArguments
-            + ["-L", "\(localPort):127.0.0.1:\(remotePort)", destination]
+        ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+         "-o", "GatewayPorts=no", "-o", "ForkAfterAuthentication=no"] + commonArguments
+            + ["-L", "127.0.0.1:\(localPort):127.0.0.1:\(remotePort)", "--", destination]
     }
 
     /// Experimental: start the remote daemon detached. The remote command is a fixed string.
     var startDaemonArguments: [String] {
-        commonArguments + [destination,
+        commonArguments + ["--", destination,
             "nohup ~/.local/bin/modeltorrent daemon start > ~/Library/Logs/modeltorrent-daemon.log 2>&1 < /dev/null &"]
     }
 }
@@ -78,7 +80,18 @@ final class Tunnel {
     private var attempts = 0
     private var retry: Task<Void, Never>?
 
-    var baseURL: URL? { localPort.map { URL(string: "http://127.0.0.1:\($0)")! } }
+    /// Every tunnel with a live ssh process, so quitting the app can end them all.
+    private static var running: [ObjectIdentifier: Tunnel] = [:]
+    static func stopAll() { Array(running.values).forEach { $0.stop() } }
+
+    private var url: URL? {
+        guard process?.isRunning == true, let localPort else { return nil }
+        return URL(string: "http://127.0.0.1:\(localPort)")!
+    }
+    /// Only usable (and only gets the token) after a probe through the forward answered while ssh was alive.
+    var baseURL: URL? { state == .connected ? url : nil }
+    /// Where to send the tokenless probe while ssh is setting up the forward.
+    var probeURL: URL? { state == .connecting ? url : nil }
 
     func start(_ target: SSHTarget) {
         stop()
@@ -96,11 +109,13 @@ final class Tunnel {
         process = nil
         localPort = nil
         state = .idle
+        Self.running[ObjectIdentifier(self)] = nil
     }
 
-    /// The first successful status call through the tunnel proves it works.
-    func markConnected() {
-        if state == .connecting { state = .connected }
+    /// Call when a probe sent to `probed` got a daemon answer. Ignored if the tunnel moved on since.
+    func markConnected(_ probed: URL) {
+        guard state == .connecting, probed == probeURL else { return }
+        state = .connected
         attempts = 0
     }
 
@@ -113,10 +128,10 @@ final class Tunnel {
         p.arguments = target.tunnelArguments(localPort: port)
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
-        let err = Pipe()
-        p.standardError = err
+        let err = PipeTail()
+        p.standardError = err.pipe
         p.terminationHandler = { [weak self] proc in
-            let text = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let text = err.finish()
             let code = proc.terminationStatus
             Task { @MainActor in self?.exited(proc, code: code, stderr: text) }
         }
@@ -125,6 +140,7 @@ final class Tunnel {
             process = p
             localPort = port
             state = .connecting
+            Self.running[ObjectIdentifier(self)] = self
         } catch {
             state = .failed(error.localizedDescription)
         }
@@ -133,6 +149,8 @@ final class Tunnel {
     private func exited(_ p: Process, code: Int32, stderr: String) {
         guard p === process, target != nil else { return }   // stopped on purpose, or replaced
         process = nil
+        localPort = nil
+        Self.running[ObjectIdentifier(self)] = nil
         let reason = stderr.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("Warning: Permanently added") }.last
         state = .failed(reason ?? "ssh exited with status \(code).")
@@ -146,45 +164,94 @@ final class Tunnel {
     }
 }
 
+/// Drains a pipe as data arrives, so the child never blocks on a full pipe, and keeps only the last `limit` bytes.
+final class PipeTail: @unchecked Sendable {
+    let pipe = Pipe()
+    private let lock = NSLock()
+    private var data = Data()
+    private let limit: Int
+
+    init(limit: Int = 64 * 1024) {
+        self.limit = limit
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil } else { self?.append(d) }
+        }
+    }
+
+    private func append(_ d: Data) {
+        lock.lock(); defer { lock.unlock() }
+        data.append(d)
+        if data.count > limit { data.removeFirst(data.count - limit) }
+    }
+
+    /// Call once the process has exited: stops draining and returns what was kept.
+    func finish() -> String {
+        let h = pipe.fileHandleForReading
+        h.readabilityHandler = nil
+        append(h.readDataToEndOfFile())
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+enum Subprocess {
+    struct Result: Sendable { var status: Int32; var out: String; var err: String }
+
+    /// Runs a program to completion with stdout and stderr drained (stderr folded into `out` when `merge`).
+    /// Cancelling the calling task terminates the program.
+    static func run(_ exe: URL, _ args: [String], merge: Bool = false) async throws -> Result {
+        nonisolated(unsafe) let p = Process()
+        p.executableURL = exe
+        p.arguments = args
+        p.standardInput = FileHandle.nullDevice
+        let out = PipeTail(), err = merge ? out : PipeTail()
+        p.standardOutput = out.pipe
+        p.standardError = err.pipe
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                p.terminationHandler = { proc in
+                    cont.resume(returning: Result(status: proc.terminationStatus, out: out.finish(), err: merge ? "" : err.finish()))
+                }
+                do {
+                    try p.run()
+                    if Task.isCancelled { p.terminate() }
+                } catch { cont.resume(throwing: error) }
+            }
+        } onCancel: {
+            if p.isRunning { p.terminate() }
+        }
+    }
+}
+
 enum RemoteDaemon {
     /// Remote command that prints the daemon token: macOS location first, then Linux.
     static let catTokenCommand =
         #"cat "$HOME/Library/Application Support/modeltorrent/daemon.token" 2>/dev/null || cat "$HOME/.config/modeltorrent/daemon.token" 2>/dev/null"#
 
+    static func tokenArguments(_ target: SSHTarget) -> [String] {
+        target.commonArguments + ["--", target.destination, catTokenCommand]
+    }
+
     /// Reads the remote token over ssh with the node's identity. nil if none (daemon without auth) or ssh failed.
     static func token(_ target: SSHTarget) async -> String? {
-        await withCheckedContinuation { cont in
-            let p = Process()
-            p.executableURL = URL(filePath: "/usr/bin/ssh")
-            p.arguments = target.commonArguments + [target.destination, catTokenCommand]
-            p.standardInput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            let out = Pipe()
-            p.standardOutput = out
-            p.terminationHandler = { proc in
-                let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                cont.resume(returning: proc.terminationStatus == 0 && !text.isEmpty ? text : nil)
-            }
-            do { try p.run() } catch { cont.resume(returning: nil) }
-        }
+        guard target.problem == nil,
+              let r = try? await Subprocess.run(URL(filePath: "/usr/bin/ssh"), tokenArguments(target)),
+              r.status == 0 else { return nil }
+        let text = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     /// Runs the detached start command over ssh and returns ssh's error text, if any.
     static func start(_ target: SSHTarget) async -> String? {
-        await withCheckedContinuation { cont in
-            let p = Process()
-            p.executableURL = URL(filePath: "/usr/bin/ssh")
-            p.arguments = target.startDaemonArguments
-            p.standardInput = FileHandle.nullDevice
-            p.standardOutput = FileHandle.nullDevice
-            let err = Pipe()
-            p.standardError = err
-            p.terminationHandler = { proc in
-                let text = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                cont.resume(returning: proc.terminationStatus == 0 ? nil : (text.isEmpty ? "ssh failed." : text))
-            }
-            do { try p.run() } catch { cont.resume(returning: error.localizedDescription) }
+        if let problem = target.problem { return problem }
+        do {
+            let r = try await Subprocess.run(URL(filePath: "/usr/bin/ssh"), target.startDaemonArguments)
+            if r.status == 0 { return nil }
+            let text = r.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? "ssh failed." : text
+        } catch {
+            return error.localizedDescription
         }
     }
 }

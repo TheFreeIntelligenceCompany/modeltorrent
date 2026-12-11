@@ -116,6 +116,7 @@ struct AddField: View {
                 TextField("Paste magnet or catalog id", text: $text)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(submit)
+                if busy { ProgressView().controlSize(.small) }
                 Button("Add", action: submit)
                     .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || busy)
             }

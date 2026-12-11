@@ -11,6 +11,7 @@ struct DaemonClient: Sendable {
         case notDaemon
         case unauthorized(String?)
         case forbidden(String?)
+        case conflict
 
         var errorDescription: String? {
             switch self {
@@ -18,6 +19,7 @@ struct DaemonClient: Sendable {
             case .notDaemon: "Another program is answering on this port. It is not the ModelTorrent daemon."
             case .unauthorized(let msg): "Token rejected" + (msg.map { ": \($0)" } ?? ".")
             case .forbidden(let msg): "The daemon refused the request (403)" + (msg.map { ": \($0)" } ?? ".")
+            case .conflict: "This torrent changed on the daemon; refresh and try again."
             }
         }
     }
@@ -27,6 +29,14 @@ struct DaemonClient: Sendable {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 3
         c.timeoutIntervalForResource = 10
+        return URLSession(configuration: c)
+    }()
+
+    /// Adding can fetch a .torrent or resolve a catalog id first.
+    private static let adding: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 120
+        c.timeoutIntervalForResource = 120
         return URLSession(configuration: c)
     }()
 
@@ -48,16 +58,23 @@ struct DaemonClient: Sendable {
 
     func add(source: String) async throws -> Torrent {
         let body = try JSONEncoder().encode(AddRequest(source: source))
-        let data = try await send("v1/torrents/add", method: "POST", body: body)
+        let data = try await send("v1/torrents/add", method: "POST", body: body, session: Self.adding)
         return try JSONDecoder.daemon.decode(AddResponse.self, from: data).torrent
     }
 
-    func pause(_ id: Int) async throws { _ = try await send("v1/torrents/\(id)/pause", method: "POST") }
-    func resume(_ id: Int) async throws { _ = try await send("v1/torrents/\(id)/resume", method: "POST") }
+    // Ids are reused and reset on restart, so id-based calls also send the infohash. Daemons that
+    // check it answer 409 on a mismatch; older ones ignore the unknown query parameter.
+    func pause(_ id: Int, infohash: String) async throws {
+        _ = try await send("v1/torrents/\(id)/pause", method: "POST", query: [URLQueryItem(name: "infohash", value: infohash)])
+    }
+    func resume(_ id: Int, infohash: String) async throws {
+        _ = try await send("v1/torrents/\(id)/resume", method: "POST", query: [URLQueryItem(name: "infohash", value: infohash)])
+    }
 
-    func remove(_ id: Int, deleteFiles: Bool) async throws {
+    func remove(_ id: Int, infohash: String, deleteFiles: Bool) async throws {
         _ = try await send("v1/torrents/\(id)", method: "DELETE",
-                           query: [URLQueryItem(name: "delete_files", value: deleteFiles ? "true" : "false")])
+                           query: [URLQueryItem(name: "delete_files", value: deleteFiles ? "true" : "false"),
+                                   URLQueryItem(name: "infohash", value: infohash)])
     }
 
     func verify(_ id: Int) async throws -> VerifyResponse {
@@ -83,6 +100,7 @@ struct DaemonClient: Sendable {
             let msg = try? JSONDecoder().decode(ErrorBody.self, from: data).error
             if code == 401 { throw Failure.unauthorized(msg) }
             if code == 403 { throw Failure.forbidden(msg) }
+            if code == 409 { throw Failure.conflict }
             throw Failure.http(code, msg)
         }
         return data
@@ -172,13 +190,6 @@ enum LocalDaemon {
         let rc = posix_spawn(&pid, binary.path, &actions, &attr, argv, environ)
         guard rc == 0 else { throw POSIXError(.init(rawValue: rc) ?? .EIO) }
         return pid
-    }
-
-    /// True while `pid` exists. Also reaps it if it already exited.
-    static func isRunning(_ pid: pid_t) -> Bool {
-        var status: Int32 = 0
-        if waitpid(pid, &status, WNOHANG) == pid { return false }
-        return kill(pid, 0) == 0
     }
 
     /// Last lines of the daemon log, for start failures.

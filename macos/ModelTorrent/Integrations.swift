@@ -11,11 +11,12 @@ import Foundation
 ///   `--user-repo` skips prompts, `-y` skips confirmations (lms import --help, lmstudio-ai/docs import.md).
 enum Integrations {
     struct Weights: Equatable, Sendable {
-        var gguf: String?            // first .gguf (first shard of a split model)
+        var gguf: String?            // the model's .gguf (first shard of a split model); nil when none or ambiguous
         var hasSafetensors: Bool
     }
 
-    nonisolated static func scan(_ folder: String) -> Weights {
+    /// Slow on big folders: call off the main actor.
+    nonisolated static func scan(_ folder: String, name: String) -> Weights {
         guard let e = FileManager.default.enumerator(at: URL(filePath: folder), includingPropertiesForKeys: nil,
                                                       options: [.skipsHiddenFiles]) else { return Weights(gguf: nil, hasSafetensors: false) }
         var ggufs: [String] = []
@@ -27,7 +28,28 @@ enum Integrations {
             default: break
             }
         }
-        return Weights(gguf: ggufs.sorted().first, hasSafetensors: safetensors)
+        return Weights(gguf: pickGGUF(ggufs, name: name), hasSafetensors: safetensors)
+    }
+
+    /// The one .gguf to open: the only one, else the one named like the torrent. Later shards of a
+    /// split model (-0000N-of-) don't count. nil when it's ambiguous, so the actions stay hidden.
+    nonisolated static func pickGGUF(_ paths: [String], name: String) -> String? {
+        func key(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
+        func stem(_ p: String) -> String {
+            let base = URL(filePath: p).deletingPathExtension().lastPathComponent
+            return base.replacing(/-\d{5}-of-\d{5}$/, with: "")
+        }
+        let firsts = paths.filter { p in
+            guard let m = p.firstMatch(of: /-(\d{5})-of-\d{5}\.gguf$/.ignoresCase()) else { return true }
+            return Int(m.1) == 1
+        }.sorted()
+        if firsts.count == 1 { return firsts[0] }
+        let n = key(name)
+        guard !n.isEmpty else { return nil }
+        let exact = firsts.filter { key(stem($0)) == n }
+        if exact.count == 1 { return exact[0] }
+        let containing = firsts.filter { key(stem($0)).contains(n) }
+        return containing.count == 1 ? containing[0] : nil
     }
 
     // MARK: Locating the tools
@@ -65,7 +87,14 @@ enum Integrations {
         return trimmed.isEmpty ? "model" : String(trimmed.prefix(60))
     }
 
-    nonisolated static func modelfile(gguf: String) -> String { "FROM \(gguf)\n" }
+    /// A line break in the path would add Modelfile instructions, so refuse it.
+    nonisolated static func modelfile(gguf: String) throws -> String {
+        guard !gguf.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) else {
+            throw NSError(domain: "ModelTorrent", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "The file name has a line break. Rename it and try again."])
+        }
+        return "FROM \(gguf)\n"
+    }
 
     /// POSIX single-quoting: 'it'\''s'.
     nonisolated static func shellQuote(_ s: String) -> String {
@@ -84,25 +113,11 @@ enum Integrations {
 
     /// Runs a tool and returns its combined output, or throws with the last lines of it.
     static func run(_ exe: URL, _ args: [String]) async throws -> String {
-        try await withCheckedThrowingContinuation { cont in
-            let p = Process()
-            p.executableURL = exe
-            p.arguments = args
-            p.standardInput = FileHandle.nullDevice
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = out
-            p.terminationHandler = { proc in
-                let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                if proc.terminationStatus == 0 { cont.resume(returning: text) }
-                else {
-                    let tail = text.split(separator: "\n").suffix(3).joined(separator: "\n")
-                    cont.resume(throwing: NSError(domain: "ModelTorrent", code: Int(proc.terminationStatus),
-                                                  userInfo: [NSLocalizedDescriptionKey: tail.isEmpty ? "\(exe.lastPathComponent) failed" : tail]))
-                }
-            }
-            do { try p.run() } catch { cont.resume(throwing: error) }
-        }
+        let r = try await Subprocess.run(exe, args, merge: true)
+        if r.status == 0 { return r.out }
+        let tail = r.out.split(separator: "\n").suffix(3).joined(separator: "\n")
+        throw NSError(domain: "ModelTorrent", code: Int(r.status),
+                      userInfo: [NSLocalizedDescriptionKey: tail.isEmpty ? "\(exe.lastPathComponent) failed" : tail])
     }
 
     /// Creates the Ollama model from the GGUF, then opens Terminal with `ollama run`.

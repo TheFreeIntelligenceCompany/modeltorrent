@@ -20,6 +20,23 @@ struct Node: Codable, Identifiable, Hashable, Sendable {
         return Node(id: localID, name: "This Mac", baseURL: env ?? "http://127.0.0.1:\(port)")
     }
     var isLocal: Bool { id == Self.localID }
+
+    /// The local token only goes to a daemon on this Mac, even when MODELTORRENT_DAEMON_URL points elsewhere.
+    static func isLoopback(_ url: URL?) -> Bool {
+        guard let host = url?.host()?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased() else { return false }
+        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+    }
+}
+
+/// Bearer tokens per node. A read that finishes after the user switched nodes is dropped, so it
+/// can't overwrite the token of the node now selected.
+struct TokenCache {
+    private var byNode: [UUID: String?] = [:]
+    func token(for node: UUID) -> String?? { byNode[node] }
+    mutating func store(_ token: String?, for node: UUID, selected: UUID) {
+        if node == selected { byNode[node] = .some(token) }
+    }
+    mutating func clear() { byNode = [:] }
 }
 
 struct Sample: Identifiable, Sendable {
@@ -68,7 +85,10 @@ final class DaemonStore {
     var node: Node { nodes.first { $0.id == selectedNodeID } ?? nodes[0] }
 
     // Daemon process (This Mac only)
+    /// Our unreaped child. Only `reapChild` reaps it and clears this in the same step, so a PID we
+    /// signal is always still ours (a zombie keeps its PID until reaped).
     private(set) var launchedPID: pid_t?
+    private var stopSent: pid_t?
     private(set) var launchError: String?
     var binaryURL: URL? { LocalDaemon.binary() }
 
@@ -79,6 +99,7 @@ final class DaemonStore {
     private var visibleSurfaces = 0
     private var failures = 0
     private var pollTask: Task<Void, Never>?
+    private var scanning: Set<String> = []
 
     /// 1 s while the window or popover is visible, 5 s otherwise, backing off to 10 s while unreachable.
     var pollInterval: Duration {
@@ -102,7 +123,7 @@ final class DaemonStore {
     }
 
     /// Called when the app quits: end the ssh process this app started.
-    func shutdown() { tunnel.stop() }
+    func shutdown() { Tunnel.stopAll() }
 
     // MARK: Derived values
 
@@ -116,7 +137,7 @@ final class DaemonStore {
     func count(_ f: Filter) -> Int { torrents.filter(f.includes).count }
 
     /// True when the app started the daemon itself and that process is still alive.
-    var canStopDaemon: Bool { node.isLocal && launchedPID.map(LocalDaemon.isRunning) == true }
+    var canStopDaemon: Bool { node.isLocal && launchedPID != nil && launchedPID != stopSent }
 
     // MARK: Polling
 
@@ -145,12 +166,16 @@ final class DaemonStore {
     }
 
     func refresh() async {
+        reapChild()
         let node = self.node
         if let ssh = node.ssh {
             if tunnel.state == .idle { tunnel.start(ssh) }
+            if let probe = tunnel.probeURL, await Self.probe(probe) { tunnel.markConnected(probe) }
+            guard node.id == selectedNodeID else { return }
             if tunnel.baseURL == nil {
                 failures += 1
                 if case .failed(let why) = tunnel.state { connection = .offline(why) }
+                else if failures >= 4 { connection = .offline("The tunnel opened, but no daemon answered on port \(ssh.remotePort).") }
                 return
             }
         } else if URL(string: node.baseURL) == nil {
@@ -161,7 +186,6 @@ final class DaemonStore {
             let s = try await call { try await $0.status() }
             guard node.id == selectedNodeID else { return }   // node switched mid-request
             apply(s)
-            if node.ssh != nil { tunnel.markConnected() }
             refused = false
             connection = .online
             failures = 0
@@ -173,12 +197,17 @@ final class DaemonStore {
             refused = error is DaemonClient.Failure || error is LocalDaemon.TokenError
             if node.ssh != nil, case .failed(let why) = tunnel.state {
                 connection = .offline(why)
-            } else if node.ssh != nil, tunnel.state == .connecting, failures < 4 {
-                connection = .connecting   // ssh is still setting up the forward
             } else {
                 connection = .offline(error.localizedDescription)
             }
         }
+    }
+
+    /// Tokenless status call: did a daemon answer here? A 401 counts (it wants the token we haven't sent yet).
+    private static func probe(_ url: URL) async -> Bool {
+        do { _ = try await DaemonClient(baseURL: url).status(); return true }
+        catch DaemonClient.Failure.unauthorized { return true }
+        catch { return false }
     }
 
     private func apply(_ new: DaemonStatus) {
@@ -189,8 +218,15 @@ final class DaemonStore {
             Task { await self.verify(t, notify: true) }
         }
         if node.isLocal {
-            for t in new.torrents where t.stats.finished && (old[t.infohash]?.stats.finished != true || weights[t.infohash] == nil) {
-                weights[t.infohash] = Integrations.scan(t.outputFolder)
+            for t in new.torrents where t.stats.finished && !scanning.contains(t.infohash)
+                && (old[t.infohash]?.stats.finished != true || weights[t.infohash] == nil) {
+                scanning.insert(t.infohash)
+                let (nodeID, folder, name, hash) = (selectedNodeID, t.outputFolder, t.name, t.infohash)
+                Task {
+                    let w = await Task.detached { Integrations.scan(folder, name: name) }.value
+                    scanning.remove(hash)
+                    if nodeID == selectedNodeID { weights[hash] = w }
+                }
             }
         }
         if status != new { status = new }
@@ -210,8 +246,7 @@ final class DaemonStore {
         rowError = [:]
         weights = [:]
         rowInfo = [:]
-        token = nil
-        tokenLoaded = false
+        tokens.clear()
         failures = 0
         tunnel.stop()
         if let ssh = node.ssh { tunnel.start(ssh) }
@@ -249,17 +284,28 @@ final class DaemonStore {
         let t = Tunnel()
         t.start(ssh)
         defer { t.stop() }
-        let remoteToken = await RemoteDaemon.token(ssh)
-        var last = "Timed out after 15 seconds."
-        for _ in 0..<15 {
+        // One deadline for the tunnel and the token read; cancelling ends both ssh processes.
+        let work = Task { await Self.probeThrough(t, ssh) }
+        let timer = Task { try? await Task.sleep(for: .seconds(15)); work.cancel() }
+        defer { timer.cancel() }
+        return await work.value ?? "Failed: Timed out after 15 seconds."
+    }
+
+    private static func probeThrough(_ t: Tunnel, _ ssh: SSHTarget) async -> String? {
+        while !Task.isCancelled {
             if case .failed(let why) = t.state { return "Failed: \(why)" }
-            if let u = t.baseURL, let s = try? await DaemonClient(baseURL: u, token: remoteToken).status() {
-                return "Connected: \(s.torrentCount) torrent(s), up \(Fmt.uptime(s.uptimeSecs))."
+            if let u = t.probeURL, await probe(u) { t.markConnected(u) }
+            if let u = t.baseURL {
+                let remoteToken = await RemoteDaemon.token(ssh)
+                guard !Task.isCancelled else { return nil }
+                do {
+                    let s = try await DaemonClient(baseURL: u, token: remoteToken).status()
+                    return "Connected: \(s.torrentCount) torrent(s), up \(Fmt.uptime(s.uptimeSecs))."
+                } catch { return "Failed: \(error.localizedDescription)" }
             }
-            last = t.state == .connecting ? "The tunnel opened, but no daemon answered on port \(ssh.remotePort)." : last
             try? await Task.sleep(for: .seconds(1))
         }
-        return "Failed: \(last)"
+        return nil
     }
 
     func removeNode(_ id: UUID) {
@@ -275,28 +321,28 @@ final class DaemonStore {
     // MARK: Actions
 
     /// Bearer token for the selected node, in memory only. Read once per connection, again after a 401.
-    private var token: String?
-    private var tokenLoaded = false
+    private var tokens = TokenCache()
 
     private var baseURL: URL? { node.ssh != nil ? tunnel.baseURL : URL(string: node.baseURL) }
 
-    private func loadToken(_ node: Node) async throws {
-        if node.isLocal { token = try LocalDaemon.readToken() }
-        else if let ssh = node.ssh { token = await RemoteDaemon.token(ssh) }
-        else { token = nil }   // direct URL: no token source; a 401 explains itself
-        tokenLoaded = true
+    private func loadToken(_ node: Node) async throws -> String? {
+        let t: String?
+        if node.isLocal { t = Node.isLoopback(URL(string: node.baseURL)) ? try LocalDaemon.readToken() : nil }
+        else if let ssh = node.ssh { t = await RemoteDaemon.token(ssh) }
+        else { t = nil }   // direct URL: no token source; a 401 explains itself
+        tokens.store(t, for: node.id, selected: selectedNodeID)
+        return t
     }
 
     /// Runs a daemon call with the token; on 401 re-reads the token and retries once.
     private func call<T>(_ op: (DaemonClient) async throws -> T) async throws -> T {
         guard let url = baseURL else { throw DaemonClient.Failure.http(-1, "Not connected to \(node.name).") }
         let node = self.node
-        if !tokenLoaded { try await loadToken(node) }
+        let token: String? = if let cached = tokens.token(for: node.id) { cached } else { try await loadToken(node) }
         do {
             return try await op(DaemonClient(baseURL: url, token: token))
         } catch DaemonClient.Failure.unauthorized {
-            try await loadToken(node)
-            return try await op(DaemonClient(baseURL: url, token: token))
+            return try await op(DaemonClient(baseURL: url, token: try await loadToken(node)))
         }
     }
 
@@ -307,28 +353,36 @@ final class DaemonStore {
 
     func togglePause(_ t: Torrent) async {
         guard let id = currentID(t.infohash) else { return }
-        await run(t.infohash) {
-            if t.stats.state == .paused { try await self.call { try await $0.resume(id) } }
-            else { try await self.call { try await $0.pause(id) } }
+        let h = t.infohash
+        await run(h) {
+            if t.stats.state == .paused { try await self.call { try await $0.resume(id, infohash: h) } }
+            else { try await self.call { try await $0.pause(id, infohash: h) } }
         }
     }
 
     func setAllPaused(_ paused: Bool) async {
+        let nodeID = selectedNodeID
         for t in torrents where (t.stats.state == .paused) != paused && !t.stats.finished {
+            guard nodeID == selectedNodeID else { return }
             await togglePause(t)
         }
     }
 
     func remove(_ t: Torrent, deleteFiles: Bool) async {
-        guard let id = currentID(t.infohash) else { return }
-        await run(t.infohash) { try await self.call { try await $0.remove(id, deleteFiles: deleteFiles) } }
+        let nodeID = selectedNodeID
+        await refresh()   // re-resolve the id right before deleting: ids are reused
+        guard nodeID == selectedNodeID, let id = currentID(t.infohash) else { return }
+        let h = t.infohash
+        await run(h) { try await self.call { try await $0.remove(id, infohash: h, deleteFiles: deleteFiles) } }
     }
 
     func verify(_ t: Torrent, notify: Bool = false) async {
         guard let id = currentID(t.infohash) else { return }
+        let nodeID = selectedNodeID
         verifyBadge[t.infohash] = .running
         do {
             let r = try await call { try await $0.verify(id) }
+            guard nodeID == selectedNodeID else { return }
             verifyBadge[t.infohash] = r.verified ? .passed : .failed(r.report.problems)
             if notify {
                 Notifier.post(id: t.infohash,
@@ -336,6 +390,7 @@ final class DaemonStore {
                               body: r.verified ? t.name : "\(t.name): \(r.report.problems)")
             }
         } catch {
+            guard nodeID == selectedNodeID else { return }
             verifyBadge[t.infohash] = .failed(error.localizedDescription)
         }
     }
@@ -344,11 +399,14 @@ final class DaemonStore {
     func add(_ source: String) async {
         let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return }
+        let nodeID = selectedNodeID
         do {
             let t = try await call { try await $0.add(source: s) }
+            guard nodeID == selectedNodeID else { return }
             notice = "Added \(t.name)"
             await refresh()
         } catch {
+            guard nodeID == selectedNodeID else { return }
             notice = error.localizedDescription
         }
     }
@@ -367,10 +425,13 @@ final class DaemonStore {
     }
 
     private func run(_ infohash: String, _ op: () async throws -> Void) async {
+        let nodeID = selectedNodeID
         do {
             try await op()
+            guard nodeID == selectedNodeID else { return }
             rowError[infohash] = nil
         } catch {
+            guard nodeID == selectedNodeID else { return }
             rowError[infohash] = error.localizedDescription
         }
         await refresh()
@@ -384,14 +445,14 @@ final class DaemonStore {
         do {
             let pid = try LocalDaemon.start(bin)
             launchedPID = pid
+            stopSent = nil
             connection = .connecting
             failures = 0
             restartPolling()
             // If it dies right away (port taken, bad config), show why.
             Task {
                 try? await Task.sleep(for: .seconds(3))
-                if !LocalDaemon.isRunning(pid), launchedPID == pid {
-                    launchedPID = nil
+                if launchedPID == pid, stopSent != pid, reapChild() {
                     launchError = LocalDaemon.logTail() ?? "The daemon exited right after starting."
                 }
             }
@@ -403,17 +464,31 @@ final class DaemonStore {
     /// Experimental: `ssh host 'nohup ~/.local/bin/modeltorrent daemon start &'` for SSH nodes.
     func startRemoteDaemon() async {
         guard let ssh = node.ssh else { return }
-        launchError = await RemoteDaemon.start(ssh)
+        let nodeID = selectedNodeID
+        let error = await RemoteDaemon.start(ssh)
+        guard nodeID == selectedNodeID else { return }
+        launchError = error
         failures = 0
         restartPolling()
     }
 
     /// SIGINT, not SIGTERM: the daemon only shuts down cleanly on Ctrl-C.
     func stopDaemon() {
-        guard canStopDaemon, let pid = launchedPID else { return }
-        kill(pid, SIGINT)
-        launchedPID = nil
+        guard canStopDaemon, !reapChild(), let pid = launchedPID else { return }
+        kill(pid, SIGINT)   // still unreaped, so this PID is still our child
+        stopSent = pid
         restartPolling()
+    }
+
+    /// The one place that reaps the daemon child. Returns true when it had exited.
+    @discardableResult
+    private func reapChild() -> Bool {
+        guard let pid = launchedPID else { return false }
+        var status: Int32 = 0
+        guard waitpid(pid, &status, WNOHANG) == pid else { return false }
+        launchedPID = nil
+        stopSent = nil
+        return true
     }
 
     // MARK: Other apps (This Mac only)
@@ -443,7 +518,7 @@ final class DaemonStore {
     // MARK: Files
 
     nonisolated static func llamaCommand(_ path: String) -> String {
-        "llama-cli -m \"\(path.replacingOccurrences(of: "\"", with: "\\\""))\""
+        "llama-cli -m " + Integrations.shellQuote(path)
     }
 }
 

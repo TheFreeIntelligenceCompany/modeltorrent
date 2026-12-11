@@ -276,6 +276,9 @@ pub struct DaemonControlParams {
     pub action: String,
     /// Numeric torrent ID (required for "pause" and "resume").
     pub id: Option<usize>,
+    /// Optional infohash of that torrent (from daemon_status); the daemon refuses the action
+    /// if the ID now names a different torrent.
+    pub infohash: Option<String>,
     /// Optional daemon control URL override.
     pub daemon_url: Option<String>,
 }
@@ -688,7 +691,7 @@ impl ModelTorrentMcp {
         Parameters(params): Parameters<DaemonUrlParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
-        let client = DaemonClient::new(&url)
+        let client = DaemonClient::for_untrusted_url(&url, &self.cfg.daemon_url())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let st = client
             .status()
@@ -706,7 +709,7 @@ impl ModelTorrentMcp {
         Parameters(params): Parameters<DaemonDownloadParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
-        let client = DaemonClient::new(&url)
+        let client = DaemonClient::for_untrusted_url(&url, &self.cfg.daemon_url())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let mut parsed_peers = Vec::new();
         for p in &params.peers {
@@ -737,7 +740,7 @@ impl ModelTorrentMcp {
         Parameters(params): Parameters<DaemonControlParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
-        let client = DaemonClient::new(&url)
+        let client = DaemonClient::for_untrusted_url(&url, &self.cfg.daemon_url())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         match params.action.as_str() {
             "pause" => {
@@ -745,7 +748,7 @@ impl ModelTorrentMcp {
                     ErrorData::invalid_params("id is required for action 'pause'", None)
                 })?;
                 let resp = client
-                    .pause(id)
+                    .pause(id, params.infohash.as_deref())
                     .await
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 json_result(&resp)
@@ -755,7 +758,7 @@ impl ModelTorrentMcp {
                     ErrorData::invalid_params("id is required for action 'resume'", None)
                 })?;
                 let resp = client
-                    .resume(id)
+                    .resume(id, params.infohash.as_deref())
                     .await
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 json_result(&resp)

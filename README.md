@@ -121,6 +121,8 @@ modeltorrent daemon resume 0
 modeltorrent daemon rescan
 ```
 
+**Control API auth.** The control API listens on loopback only and every request must send `Authorization: Bearer <token>`. On first start the daemon creates a random token in `daemon.token` next to `config.json` (`~/Library/Application Support/modeltorrent/daemon.token` on macOS, `~/.config/modeltorrent/daemon.token` on Linux) with mode `0600`; the CLI, TUI, and MCP tools read it automatically, and `MODELTORRENT_DAEMON_TOKEN` overrides it. The daemon also rejects requests whose `Host` is not a loopback name and any request carrying a browser `Origin` header, so web pages cannot drive it. To control a remote node, tunnel with `ssh -L 7878:127.0.0.1:7878 host` and set `MODELTORRENT_DAEMON_TOKEN` to that node's token.
+
 ### 5. Run a Live OpenWeight Discovery Hub
 ```bash
 # Lightweight HTTP/JSON Discovery Hub (GET /v1/models, POST /v1/announce, GET /v1/catalog.json)

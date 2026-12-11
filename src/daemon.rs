@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,15 @@ pub struct DeleteTorrentQuery {
     /// When `true`, also delete the downloaded model files from disk (default: `false`).
     #[serde(default)]
     pub delete_files: bool,
+    /// Optional guard: refuse (409) unless the id still names the torrent with this infohash.
+    pub infohash: Option<String>,
+}
+
+/// Query parameters for `POST /v1/torrents/{id}/pause` and `/resume`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct InfohashQuery {
+    /// Optional guard: refuse (409) unless the id still names the torrent with this infohash.
+    pub infohash: Option<String>,
 }
 
 /// Response payload for `DELETE /v1/torrents/{id}`.
@@ -205,6 +215,8 @@ pub struct DaemonState {
     cfg: DaemonConfig,
     engine: Arc<ModelTorrentEngine>,
     entries: Arc<RwLock<Vec<ManagedEntry>>>,
+    /// Next torrent id; ids are never reused within a daemon run.
+    next_id: Arc<AtomicUsize>,
 }
 
 impl DaemonState {
@@ -238,6 +250,7 @@ impl DaemonState {
             cfg,
             engine: Arc::new(engine),
             entries: Arc::new(RwLock::new(Vec::new())),
+            next_id: Arc::new(AtomicUsize::new(0)),
         };
 
         if state.cfg.auto_seed {
@@ -327,7 +340,7 @@ impl DaemonState {
 
             {
                 let mut guard = self.entries.write().unwrap();
-                let next_id = guard.iter().map(|e| e.id).max().map(|m| m + 1).unwrap_or(0);
+                let next_id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 guard.push(ManagedEntry {
                     id: next_id,
                     name: created.name.clone(),
@@ -442,8 +455,9 @@ fn is_openweight_model_dir(dir: &Path) -> bool {
     detect_format(&names) != ModelFormat::Unknown
 }
 
-/// Build the local loopback control API router for the daemon.
-pub fn build_daemon_router(state: DaemonState) -> Router {
+/// Build the local loopback control API router for the daemon. Every route requires a
+/// loopback `Host`, no browser `Origin`, and `Authorization: Bearer <token>` (see `daemon_auth`).
+pub fn build_daemon_router(state: DaemonState, token: String) -> Router {
     Router::new()
         .route("/v1/status", get(handle_status))
         .route("/v1/torrents/add", post(handle_add))
@@ -453,6 +467,10 @@ pub fn build_daemon_router(state: DaemonState) -> Router {
         .route("/v1/torrents/{id}/pause", post(handle_pause))
         .route("/v1/torrents/{id}/resume", post(handle_resume))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(token),
+            crate::daemon_auth::require_auth,
+        ))
 }
 
 /// Start the ModelTorrent daemon (engine + auto-seed + hub heartbeats + control API) until Ctrl-C.
@@ -469,6 +487,7 @@ pub async fn run_daemon(
         .into());
     }
 
+    let token = crate::daemon_auth::server_token()?;
     let state = DaemonState::start(cfg.clone()).await?;
     let listener = tokio::net::TcpListener::bind(cfg.control_addr)
         .await
@@ -529,7 +548,7 @@ pub async fn run_daemon(
         println!("  Press Ctrl+C to stop daemon gracefully.");
     }
 
-    let app = build_daemon_router(state.clone());
+    let app = build_daemon_router(state.clone(), token);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -677,7 +696,7 @@ async fn handle_add(
     let stats = snapshot_stats(&handle);
     let id = {
         let mut guard = state.entries.write().unwrap();
-        let next_id = guard.iter().map(|e| e.id).max().map(|m| m + 1).unwrap_or(0);
+        let next_id = state.next_id.fetch_add(1, Ordering::Relaxed);
         guard.push(ManagedEntry {
             id: next_id,
             name: display_name.clone(),
@@ -702,20 +721,39 @@ async fn handle_add(
     }))
 }
 
-async fn handle_pause(
-    State(state): State<DaemonState>,
-    AxumPath(id): AxumPath<usize>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let handle = {
-        let guard = state.entries.read().unwrap();
-        guard.iter().find(|e| e.id == id).map(|e| e.handle.clone())
-    };
-    let Some(handle) = handle else {
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+/// Find torrent `id` (404 if absent). With `infohash`, refuse (409) if the id now names a
+/// different torrent, so a stale client never pauses or deletes the wrong model.
+fn lookup_entry(
+    state: &DaemonState,
+    id: usize,
+    infohash: Option<&str>,
+) -> std::result::Result<(Arc<ManagedTorrent>, String, String), ApiError> {
+    let guard = state.entries.read().unwrap();
+    let Some(e) = guard.iter().find(|e| e.id == id) else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
         ));
     };
+    if infohash.is_some_and(|h| !h.eq_ignore_ascii_case(&e.infohash)) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("torrent id {id} is now {}; refresh and retry", e.name)
+            })),
+        ));
+    }
+    Ok((e.handle.clone(), e.name.clone(), e.infohash.clone()))
+}
+
+async fn handle_pause(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<usize>,
+    Query(query): Query<InfohashQuery>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let (handle, _, _) = lookup_entry(&state, id, query.infohash.as_deref())?;
     state
         .engine
         .session()
@@ -733,17 +771,9 @@ async fn handle_pause(
 async fn handle_resume(
     State(state): State<DaemonState>,
     AxumPath(id): AxumPath<usize>,
+    Query(query): Query<InfohashQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let handle = {
-        let guard = state.entries.read().unwrap();
-        guard.iter().find(|e| e.id == id).map(|e| e.handle.clone())
-    };
-    let Some(handle) = handle else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
-        ));
-    };
+    let (handle, _, _) = lookup_entry(&state, id, query.infohash.as_deref())?;
     state
         .engine
         .session()
@@ -763,19 +793,8 @@ async fn handle_delete(
     AxumPath(id): AxumPath<usize>,
     Query(query): Query<DeleteTorrentQuery>,
 ) -> std::result::Result<Json<DaemonDeleteResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let target = {
-        let guard = state.entries.read().unwrap();
-        guard
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| (e.handle.id(), e.name.clone(), e.infohash.clone()))
-    };
-    let Some((rqbit_id, name, infohash)) = target else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
-        ));
-    };
+    let (handle, name, infohash) = lookup_entry(&state, id, query.infohash.as_deref())?;
+    let rqbit_id = handle.id();
 
     state
         .engine
@@ -849,30 +868,74 @@ async fn handle_verify(
 }
 
 /// HTTP client for talking to a locally running `modeltorrent daemon`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonClient {
     base_url: String,
     http: reqwest::Client,
+    /// Explicit token; `None` loads it per request (env or token file), loopback IP URLs only.
+    token: Option<String>,
+    /// For a caller-supplied (MCP) URL: the configured daemon URL it must match to get the token.
+    trusted_url: Option<String>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient").field("base_url", &self.base_url).finish_non_exhaustive()
+    }
 }
 
 impl DaemonClient {
+    /// Client that sends the local daemon token (`MODELTORRENT_DAEMON_TOKEN` or the token file).
+    /// Use for the configured URL or one the user typed (`--addr`, `--daemon`).
     pub fn new(base_url: &str) -> Result<Self> {
+        Self::build(base_url, None, None)
+    }
+
+    /// Client that sends an explicit token (e.g. a remote node's token over an SSH tunnel).
+    pub fn with_token(base_url: &str, token: String) -> Result<Self> {
+        Self::build(base_url, Some(token), None)
+    }
+
+    /// Client for a URL an MCP caller supplied: the local token is sent only if the URL has the
+    /// same host and port as `configured_url`; otherwise requests fail before connecting.
+    pub fn for_untrusted_url(base_url: &str, configured_url: &str) -> Result<Self> {
+        Self::build(base_url, None, Some(crate::daemon_auth::pin_localhost(configured_url)))
+    }
+
+    fn build(base_url: &str, token: Option<String>, trusted_url: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("modeltorrent/0.1")
+            // Never route the bearer token through HTTP_PROXY / ALL_PROXY.
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: crate::daemon_auth::pin_localhost(base_url),
             http,
+            token,
+            trusted_url,
         })
+    }
+
+    fn authed(&self, req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+        let token = match &self.token {
+            Some(t) => t.clone(),
+            None => {
+                crate::daemon_auth::check_local_token_target(
+                    &self.base_url,
+                    self.trusted_url.as_deref(),
+                )?;
+                crate::daemon_auth::client_token()?
+            }
+        };
+        Ok(req.bearer_auth(token))
     }
 
     pub async fn status(&self) -> Result<DaemonStatus> {
         let url = format!("{}/v1/status", self.base_url);
         let resp = self
-            .http
-            .get(&url)
+            .authed(self.http.get(&url))?
             .send()
             .await
             .with_context(|| {
@@ -880,18 +943,14 @@ impl DaemonClient {
                     "could not reach ModelTorrent daemon at {} (start it with `modeltorrent daemon start`)",
                     self.base_url
                 )
-            })?
-            .error_for_status()?
-            .json::<DaemonStatus>()
-            .await?;
-        Ok(resp)
+            })?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn add_torrent(&self, req: &DaemonAddRequest) -> Result<DaemonAddResponse> {
         let url = format!("{}/v1/torrents/add", self.base_url);
         let resp = self
-            .http
-            .post(&url)
+            .authed(self.http.post(&url))?
             .json(req)
             .send()
             .await
@@ -899,21 +958,25 @@ impl DaemonClient {
         decode_daemon_json(resp).await
     }
 
-    pub async fn pause(&self, id: usize) -> Result<serde_json::Value> {
+    /// Pause torrent `id`; with `infohash`, the daemon refuses (409) if `id` now names another torrent.
+    pub async fn pause(&self, id: usize, infohash: Option<&str>) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/pause", self.base_url);
-        let resp = self.http.post(&url).send().await?;
+        let req = with_infohash(self.http.post(&url), infohash);
+        let resp = self.authed(req)?.send().await?;
         decode_daemon_json(resp).await
     }
 
-    pub async fn resume(&self, id: usize) -> Result<serde_json::Value> {
+    /// Resume torrent `id`; `infohash` guards against a reused id as in [`Self::pause`].
+    pub async fn resume(&self, id: usize, infohash: Option<&str>) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/resume", self.base_url);
-        let resp = self.http.post(&url).send().await?;
+        let req = with_infohash(self.http.post(&url), infohash);
+        let resp = self.authed(req)?.send().await?;
         decode_daemon_json(resp).await
     }
 
     pub async fn rescan(&self) -> Result<RescanResponse> {
         let url = format!("{}/v1/torrents/rescan", self.base_url);
-        let resp = self.http.post(&url).send().await?;
+        let resp = self.authed(self.http.post(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 
@@ -921,18 +984,20 @@ impl DaemonClient {
         &self,
         id: usize,
         delete_files: bool,
+        infohash: Option<&str>,
     ) -> Result<DaemonDeleteResponse> {
         let url = format!(
             "{}/v1/torrents/{id}?delete_files={delete_files}",
             self.base_url
         );
-        let resp = self.http.delete(&url).send().await?;
+        let req = with_infohash(self.http.delete(&url), infohash);
+        let resp = self.authed(req)?.send().await?;
         decode_daemon_json(resp).await
     }
 
     pub async fn verify_torrent(&self, id: usize) -> Result<DaemonVerifyResponse> {
         let url = format!("{}/v1/torrents/{id}/verify", self.base_url);
-        let resp = self.http.get(&url).send().await?;
+        let resp = self.authed(self.http.get(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 }
@@ -980,12 +1045,27 @@ pub fn validate_magnet_uri(uri: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Add the `?infohash=` stale-id guard when the caller knows the torrent's infohash.
+fn with_infohash(req: reqwest::RequestBuilder, infohash: Option<&str>) -> reqwest::RequestBuilder {
+    match infohash {
+        Some(h) => req.query(&[("infohash", h)]),
+        None => req,
+    }
+}
+
 async fn decode_daemon_json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp.json::<T>().await?);
     }
     let body = resp.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!(
+            "daemon rejected the request (401): missing or invalid daemon token; clients read it from {} or {}",
+            crate::daemon_auth::token_path().display(),
+            crate::daemon_auth::TOKEN_ENV
+        );
+    }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
         if let Some(msg) = val.get("error").and_then(|e| e.as_str()) {
             anyhow::bail!("daemon error ({}): {msg}", status.as_u16());
@@ -1069,12 +1149,13 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_daemon_router(state.clone());
+        let token = "t".repeat(64);
+        let app = build_daemon_router(state.clone(), token.clone());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        let client = DaemonClient::with_token(&format!("http://{addr}"), token).unwrap();
         let st = client.status().await.unwrap();
         assert_eq!(st.torrent_count, 1);
         let id = st.torrents[0].id;
@@ -1086,7 +1167,7 @@ mod tests {
         assert_eq!(ver.id, id);
 
         // Delete endpoint removes torrent from daemon while preserving files by default
-        let del = client.delete_torrent(id, false).await.unwrap();
+        let del = client.delete_torrent(id, false, None).await.unwrap();
         assert!(del.ok);
         assert!(!del.deleted_files);
         assert!(weight_path.exists());

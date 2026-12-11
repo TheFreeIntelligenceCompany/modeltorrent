@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod daemon_auth;
 pub mod docs;
 pub mod engine;
 pub mod error;

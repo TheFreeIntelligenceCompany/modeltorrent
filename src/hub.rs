@@ -1,0 +1,583 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::{is_placeholder_magnet, CatalogEntry, CatalogFeed, SearchFilter};
+
+/// Default TTL (in seconds) for a live seeder announcement before it expires without a heartbeat.
+pub const DEFAULT_ANNOUNCE_TTL_SECS: u64 = 180;
+/// Maximum allowed `.torrent` payload (base64-encoded) stored on the discovery hub (2 MiB).
+const MAX_TORRENT_B64_LEN: usize = 2 * 1024 * 1024;
+
+/// Announcement sent by a live ModelTorrent seeder to an OpenWeight Discovery Hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnounceRequest {
+    pub id: String,
+    pub name: String,
+    pub family: String,
+    pub parameters: String,
+    pub format: String,
+    pub quantization: String,
+    pub license: String,
+    pub size_bytes: u64,
+    pub infohash: String,
+    pub magnet: String,
+    /// Optional reachable peer address (e.g. "203.0.113.10:6881" or "127.0.0.1:16881").
+    pub peer_addr: Option<String>,
+    /// Optional unique seeder node identifier for deduplicating heartbeats.
+    pub seeder_id: Option<String>,
+    /// Optional base64-encoded `.torrent` metainfo bytes for instant magnetless bootstrap.
+    pub torrent_b64: Option<String>,
+    /// Optional TTL override in seconds (clamped to 15..=600).
+    pub ttl_secs: Option<u64>,
+}
+
+/// Response returned by `POST /v1/announce`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnounceResponse {
+    pub ok: bool,
+    pub id: String,
+    pub infohash: String,
+    pub active_seeders: usize,
+    pub ttl_secs: u64,
+}
+
+/// Live OpenWeight model record returned by the Discovery Hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub name: String,
+    pub family: String,
+    pub parameters: String,
+    pub format: String,
+    pub quantization: String,
+    pub license: String,
+    pub size_bytes: u64,
+    pub infohash: String,
+    pub magnet: String,
+    pub seeders: usize,
+    pub peers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_b64: Option<String>,
+}
+
+impl DiscoveredModel {
+    pub fn to_catalog_entry(&self) -> CatalogEntry {
+        CatalogEntry {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            family: self.family.clone(),
+            parameters: self.parameters.clone(),
+            format: self.format.clone(),
+            quantization: self.quantization.clone(),
+            license: self.license.clone(),
+            size_bytes: self.size_bytes,
+            magnet: Some(self.magnet.clone()),
+            source_url: None,
+            description: format!(
+                "Live OpenWeight swarm ({} active seeder{}).",
+                self.seeders,
+                if self.seeders == 1 { "" } else { "s" }
+            ),
+            tags: vec![
+                "openweight".into(),
+                "live-hub".into(),
+                self.family.to_ascii_lowercase(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LiveSeeder {
+    peer_addr: Option<String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct HubRecord {
+    id: String,
+    name: String,
+    family: String,
+    parameters: String,
+    format: String,
+    quantization: String,
+    license: String,
+    size_bytes: u64,
+    infohash: String,
+    magnet: String,
+    torrent_b64: Option<String>,
+    seeders: HashMap<String, LiveSeeder>,
+}
+
+impl HubRecord {
+    fn prune(&mut self, now: Instant) {
+        self.seeders.retain(|_, s| s.expires_at > now);
+    }
+
+    fn to_discovered(&self, include_torrent: bool) -> DiscoveredModel {
+        let mut peers: Vec<String> = self
+            .seeders
+            .values()
+            .filter_map(|s| s.peer_addr.clone())
+            .collect();
+        peers.sort();
+        peers.dedup();
+
+        DiscoveredModel {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            family: self.family.clone(),
+            parameters: self.parameters.clone(),
+            format: self.format.clone(),
+            quantization: self.quantization.clone(),
+            license: self.license.clone(),
+            size_bytes: self.size_bytes,
+            infohash: self.infohash.clone(),
+            magnet: self.magnet.clone(),
+            seeders: self.seeders.len(),
+            peers,
+            torrent_b64: if include_torrent {
+                self.torrent_b64.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Shared in-memory state for the OpenWeight Discovery Hub.
+#[derive(Debug, Default, Clone)]
+pub struct HubState {
+    records: Arc<RwLock<HashMap<String, HubRecord>>>,
+}
+
+impl HubState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_all(map: &mut HashMap<String, HubRecord>, now: Instant) {
+        for rec in map.values_mut() {
+            rec.prune(now);
+        }
+        map.retain(|_, rec| !rec.seeders.is_empty());
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SearchQueryParams {
+    q: Option<String>,
+    format: Option<String>,
+    quant: Option<String>,
+    family: Option<String>,
+    license: Option<String>,
+    max_size_gb: Option<f64>,
+}
+
+/// Build the `axum::Router` for the OpenWeight Discovery Hub.
+pub fn build_hub_router(state: HubState) -> Router {
+    Router::new()
+        .route("/v1/health", get(handle_health))
+        .route("/v1/announce", post(handle_announce))
+        .route("/v1/models", get(handle_search))
+        .route("/v1/models/{id}", get(handle_get_model))
+        .route("/v1/catalog.json", get(handle_catalog_feed))
+        .with_state(state)
+}
+
+/// Run the OpenWeight Discovery Hub HTTP server until Ctrl-C.
+pub async fn serve_hub(
+    listen_addr: SocketAddr,
+    ready_file: Option<&std::path::Path>,
+    as_json: bool,
+) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .with_context(|| format!("failed to bind discovery hub on {listen_addr}"))?;
+    let bound_addr = listener.local_addr()?;
+
+    let payload = serde_json::json!({
+        "status": "listening",
+        "service": "modeltorrent-hub",
+        "listen_addr": bound_addr.to_string(),
+        "listen_port": bound_addr.port(),
+    });
+    if let Some(rf) = ready_file {
+        crate::config::atomic_write_bytes(rf, serde_json::to_string_pretty(&payload)?.as_bytes())?;
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("ModelTorrent OpenWeight Discovery Hub listening on http://{bound_addr}");
+        println!("  Health   : GET  http://{bound_addr}/v1/health");
+        println!("  Search   : GET  http://{bound_addr}/v1/models?q=...");
+        println!("  Announce : POST http://{bound_addr}/v1/announce");
+        println!("  Catalog  : GET  http://{bound_addr}/v1/catalog.json");
+    }
+
+    let app = build_hub_router(HubState::new());
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .context("discovery hub server error")?;
+    Ok(())
+}
+
+async fn handle_health(State(state): State<HubState>) -> Json<serde_json::Value> {
+    let mut map = state.records.write().unwrap();
+    HubState::prune_all(&mut map, Instant::now());
+    let live_models = map.len();
+    let live_seeders: usize = map.values().map(|r| r.seeders.len()).sum();
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "modeltorrent-hub",
+        "live_models": live_models,
+        "live_seeders": live_seeders,
+    }))
+}
+
+async fn handle_announce(
+    State(state): State<HubState>,
+    Json(req): Json<AnnounceRequest>,
+) -> std::result::Result<Json<AnnounceResponse>, (StatusCode, Json<serde_json::Value>)> {
+    if req.id.trim().is_empty() || req.infohash.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "id and infohash are required" })),
+        ));
+    }
+    if req.license.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "OpenWeight license is required" })),
+        ));
+    }
+    let fmt = req.format.to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "gguf" | "safetensors" | "onnx" | "mixed") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("unsupported OpenWeight format '{}'", req.format) })),
+        ));
+    }
+    if is_placeholder_magnet(&req.magnet) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "placeholder magnet infohashes are rejected" })),
+        ));
+    }
+    if let Some(b64) = &req.torrent_b64 {
+        if b64.len() > MAX_TORRENT_B64_LEN {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "error": "torrent_b64 exceeds 2 MiB limit" })),
+            ));
+        }
+    }
+
+    let ttl_secs = req
+        .ttl_secs
+        .unwrap_or(DEFAULT_ANNOUNCE_TTL_SECS)
+        .clamp(15, 600);
+    let now = Instant::now();
+    let expires_at = now + Duration::from_secs(ttl_secs);
+    let seeder_key = req
+        .seeder_id
+        .clone()
+        .or_else(|| req.peer_addr.clone())
+        .unwrap_or_else(|| format!("anon-{}", req.infohash));
+
+    let mut map = state.records.write().unwrap();
+    HubState::prune_all(&mut map, now);
+
+    let key = req.id.to_ascii_lowercase();
+    let rec = map.entry(key).or_insert_with(|| HubRecord {
+        id: req.id.clone(),
+        name: req.name.clone(),
+        family: req.family.clone(),
+        parameters: req.parameters.clone(),
+        format: req.format.clone(),
+        quantization: req.quantization.clone(),
+        license: req.license.clone(),
+        size_bytes: req.size_bytes,
+        infohash: req.infohash.clone(),
+        magnet: req.magnet.clone(),
+        torrent_b64: req.torrent_b64.clone(),
+        seeders: HashMap::new(),
+    });
+
+    if rec.torrent_b64.is_none() && req.torrent_b64.is_some() {
+        rec.torrent_b64 = req.torrent_b64.clone();
+    }
+    rec.seeders.insert(
+        seeder_key,
+        LiveSeeder {
+            peer_addr: req.peer_addr,
+            expires_at,
+        },
+    );
+    let active_seeders = rec.seeders.len();
+
+    Ok(Json(AnnounceResponse {
+        ok: true,
+        id: rec.id.clone(),
+        infohash: rec.infohash.clone(),
+        active_seeders,
+        ttl_secs,
+    }))
+}
+
+async fn handle_search(
+    State(state): State<HubState>,
+    Query(params): Query<SearchQueryParams>,
+) -> Json<Vec<DiscoveredModel>> {
+    let mut map = state.records.write().unwrap();
+    HubState::prune_all(&mut map, Instant::now());
+
+    let tokens: Vec<String> = params
+        .q
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut out: Vec<DiscoveredModel> = map
+        .values()
+        .filter(|r| {
+            if let Some(fmt) = &params.format {
+                if !r.format.eq_ignore_ascii_case(fmt) {
+                    return false;
+                }
+            }
+            if let Some(q) = &params.quant {
+                if !r.quantization.to_ascii_lowercase().contains(&q.to_ascii_lowercase()) {
+                    return false;
+                }
+            }
+            if let Some(fam) = &params.family {
+                if !r.family.eq_ignore_ascii_case(fam) {
+                    return false;
+                }
+            }
+            if let Some(lic) = &params.license {
+                if !r.license.to_ascii_lowercase().contains(&lic.to_ascii_lowercase()) {
+                    return false;
+                }
+            }
+            if let Some(max_gb) = params.max_size_gb {
+                let max_bytes = (max_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+                if r.size_bytes > max_bytes {
+                    return false;
+                }
+            }
+            if !tokens.is_empty() {
+                let hay = format!(
+                    "{} {} {} {} {} {} {}",
+                    r.id, r.name, r.family, r.parameters, r.format, r.quantization, r.license
+                )
+                .to_ascii_lowercase();
+                if !tokens.iter().all(|t| hay.contains(t)) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|r| r.to_discovered(false))
+        .collect();
+
+    out.sort_by(|a, b| b.seeders.cmp(&a.seeders).then_with(|| a.id.cmp(&b.id)));
+    Json(out)
+}
+
+async fn handle_get_model(
+    State(state): State<HubState>,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<DiscoveredModel>, StatusCode> {
+    let mut map = state.records.write().unwrap();
+    HubState::prune_all(&mut map, Instant::now());
+    let needle = id.trim().to_ascii_lowercase();
+    if let Some(rec) = map.get(&needle) {
+        return Ok(Json(rec.to_discovered(true)));
+    }
+    if let Some(rec) = map
+        .values()
+        .find(|r| r.infohash.eq_ignore_ascii_case(&needle))
+    {
+        return Ok(Json(rec.to_discovered(true)));
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+async fn handle_catalog_feed(State(state): State<HubState>) -> Json<CatalogFeed> {
+    let mut map = state.records.write().unwrap();
+    HubState::prune_all(&mut map, Instant::now());
+    let models = map
+        .values()
+        .map(|r| r.to_discovered(false).to_catalog_entry())
+        .collect();
+    Json(CatalogFeed {
+        name: "modeltorrent-live-hub".into(),
+        version: 1,
+        models,
+    })
+}
+
+/// HTTP client for announcing to and querying a ModelTorrent OpenWeight Discovery Hub.
+#[derive(Debug, Clone)]
+pub struct HubClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl HubClient {
+    pub fn new(base_url: &str) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent("modeltorrent/0.1")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http,
+        })
+    }
+
+    pub async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
+        let url = format!("{}/v1/announce", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to announce to discovery hub {url}"))?
+            .error_for_status()
+            .with_context(|| format!("discovery hub {url} rejected announce"))?
+            .json::<AnnounceResponse>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn search(&self, filter: &SearchFilter) -> Result<Vec<DiscoveredModel>> {
+        let url = format!("{}/v1/models", self.base_url);
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(q) = &filter.query {
+            query.push(("q", q.clone()));
+        }
+        if let Some(f) = &filter.format {
+            query.push(("format", f.clone()));
+        }
+        if let Some(q) = &filter.quantization {
+            query.push(("quant", q.clone()));
+        }
+        if let Some(f) = &filter.family {
+            query.push(("family", f.clone()));
+        }
+        if let Some(l) = &filter.license {
+            query.push(("license", l.clone()));
+        }
+        if let Some(m) = filter.max_size_gb {
+            query.push(("max_size_gb", m.to_string()));
+        }
+
+        let resp = self
+            .http
+            .get(&url)
+            .query(&query)
+            .send()
+            .await
+            .with_context(|| format!("failed to query discovery hub {url}"))?
+            .error_for_status()
+            .with_context(|| format!("discovery hub {url} returned error"))?
+            .json::<Vec<DiscoveredModel>>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn get_model(&self, id: &str) -> Result<Option<DiscoveredModel>> {
+        let url = format!("{}/v1/models/{id}", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("failed to query discovery hub {url}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let model = resp
+            .error_for_status()?
+            .json::<DiscoveredModel>()
+            .await?;
+        Ok(Some(model))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hub_announce_search_and_deduplicate_seeders() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_hub_router(HubState::new());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HubClient::new(&format!("http://{addr}")).unwrap();
+        let req1 = AnnounceRequest {
+            id: "tiny-qwen-0.5b".into(),
+            name: "Tiny Qwen 0.5B OpenWeight".into(),
+            family: "qwen".into(),
+            parameters: "0.5B".into(),
+            format: "gguf".into(),
+            quantization: "Q4_K_M".into(),
+            license: "Apache-2.0".into(),
+            size_bytes: 2_097_152,
+            infohash: "0123456789abcdef0123456789abcdef01234567".into(),
+            magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            peer_addr: Some("10.0.0.1:6881".into()),
+            seeder_id: Some("node-1".into()),
+            torrent_b64: None,
+            ttl_secs: Some(60),
+        };
+        let r1 = client.announce(&req1).await.unwrap();
+        assert_eq!(r1.active_seeders, 1);
+
+        let mut req2 = req1.clone();
+        req2.peer_addr = Some("10.0.0.2:6882".into());
+        req2.seeder_id = Some("node-2".into());
+        let r2 = client.announce(&req2).await.unwrap();
+        assert_eq!(r2.active_seeders, 2);
+
+        let found = client
+            .search(&SearchFilter {
+                query: Some("qwen".into()),
+                format: Some("gguf".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].seeders, 2);
+        assert_eq!(found[0].peers.len(), 2);
+
+        let single = client.get_model("tiny-qwen-0.5b").await.unwrap().unwrap();
+        assert_eq!(single.seeders, 2);
+
+        server.abort();
+    }
+}

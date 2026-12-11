@@ -211,6 +211,17 @@ pub fn build_schema() -> CliSchema {
                 example: "modeltorrent mcp serve",
             },
             CommandSpec {
+                name: "hub",
+                aliases: &[],
+                summary: "Run a live OpenWeight Discovery Hub where seeders announce and peers/agents search.",
+                mutates_disk: false,
+                network: true,
+                args: vec![
+                    ArgSpec { name: "listen", flag: Some("--listen"), value_type: "ip:port", required: false, default: Some("0.0.0.0:8787"), description: "Socket address for the discovery hub HTTP API." },
+                ],
+                example: "modeltorrent hub serve --listen 0.0.0.0:8787",
+            },
+            CommandSpec {
                 name: "doctor",
                 aliases: &[],
                 summary: "Run environment, disk, config, and BitTorrent socket diagnostics.",

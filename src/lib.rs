@@ -7,6 +7,7 @@ pub mod config;
 pub mod docs;
 pub mod engine;
 pub mod error;
+pub mod hub;
 pub mod manifest;
 pub mod mcp;
 pub mod ui;

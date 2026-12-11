@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 
@@ -14,6 +15,7 @@ use crate::engine::{
     inspect_torrent_bytes, snapshot_stats, DownloadOptions, EngineConfig, ModelTorrentEngine,
 };
 use crate::error::{AppError, ExitCode};
+use crate::hub::{serve_hub, AnnounceRequest, HubClient};
 use crate::manifest::{
     build_manifest, plan_publish, verify_directory, write_manifest, ManifestBuildOptions,
     ModelFormat,
@@ -114,6 +116,12 @@ pub enum Command {
     )]
     Mcp(McpArgs),
 
+    /// Run a live OpenWeight Discovery Hub where seeders announce and peers/agents search.
+    #[command(
+        after_help = "EXAMPLES:\n  modeltorrent hub serve --listen 0.0.0.0:8787\n  modeltorrent search qwen --hub http://127.0.0.1:8787"
+    )]
+    Hub(HubArgs),
+
     /// Run self-diagnostics on config, directories, catalog, and local BitTorrent socket binding.
     Doctor,
 
@@ -149,6 +157,9 @@ pub struct SearchArgs {
     /// Additional catalog JSON URL or local file to include in this search.
     #[arg(long)]
     pub catalog: Vec<String>,
+    /// Live OpenWeight Discovery Hub URL (e.g. http://127.0.0.1:8787) to query for active swarms.
+    #[arg(long, env = "MODELTORRENT_HUB")]
+    pub hub: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -218,6 +229,9 @@ pub struct GetArgs {
     /// Additional catalog JSON URL or local file to resolve model IDs.
     #[arg(long)]
     pub catalog: Vec<String>,
+    /// Live OpenWeight Discovery Hub URL to resolve model ID, .torrent, and active seeder peers.
+    #[arg(long, env = "MODELTORRENT_HUB")]
+    pub hub: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -284,6 +298,15 @@ pub struct PublishArgs {
     /// Write atomic JSON readiness info once the seed is LIVE (requires --seed).
     #[arg(long)]
     pub ready_file: Option<PathBuf>,
+    /// Announce this live OpenWeight seed to a Discovery Hub URL (requires --seed).
+    #[arg(long, env = "MODELTORRENT_HUB")]
+    pub hub: Option<String>,
+    /// Reachable peer address (host:port) to advertise to the Discovery Hub.
+    #[arg(long)]
+    pub advertise_peer: Option<String>,
+    /// Optional unique seeder node ID for Discovery Hub heartbeats.
+    #[arg(long)]
+    pub seeder_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -317,6 +340,15 @@ pub struct SeedArgs {
     /// Write atomic JSON readiness info once the seed is LIVE.
     #[arg(long)]
     pub ready_file: Option<PathBuf>,
+    /// Announce this live OpenWeight seed to a Discovery Hub URL.
+    #[arg(long, env = "MODELTORRENT_HUB")]
+    pub hub: Option<String>,
+    /// Reachable peer address (host:port) to advertise to the Discovery Hub.
+    #[arg(long)]
+    pub advertise_peer: Option<String>,
+    /// Optional unique seeder node ID for Discovery Hub heartbeats.
+    #[arg(long)]
+    pub seeder_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -394,6 +426,25 @@ pub struct CompletionArgs {
     pub shell: Shell,
 }
 
+#[derive(Debug, Args)]
+pub struct HubArgs {
+    #[command(subcommand)]
+    pub action: HubAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HubAction {
+    /// Start the OpenWeight Discovery Hub HTTP server (GET /v1/models, POST /v1/announce).
+    Serve {
+        /// Socket address to bind the discovery hub HTTP server to.
+        #[arg(long, default_value = "0.0.0.0:8787")]
+        listen: SocketAddr,
+        /// Write atomic JSON readiness file once listening.
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+    },
+}
+
 /// Main CLI dispatcher.
 pub async fn run(cli: Cli) -> Result<()> {
     if cli.json && cli.is_ndjson() {
@@ -427,6 +478,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             cmd_catalog(&mut cfg, cli.config.as_deref(), args, cli.json).await
         }
         Command::Mcp(args) => cmd_mcp(&cfg, cli.config.as_deref(), args, cli.json).await,
+        Command::Hub(args) => cmd_hub(args, cli.json).await,
         Command::Doctor => cmd_doctor(&cfg, cli.config.as_deref(), cli.json).await,
         Command::Guide => cmd_guide(cli.json),
         Command::Schema(args) => cmd_schema(args),
@@ -461,7 +513,6 @@ fn write_ready_file(path: &Path, value: &serde_json::Value) -> Result<()> {
 }
 
 async fn cmd_search(cfg: &AppConfig, args: SearchArgs, as_json: bool) -> Result<()> {
-    let catalog = load_merged_catalog(cfg, &args.catalog).await?;
     let filter = SearchFilter {
         query: args.query,
         format: args.format,
@@ -470,6 +521,32 @@ async fn cmd_search(cfg: &AppConfig, args: SearchArgs, as_json: bool) -> Result<
         license: args.license,
         max_size_gb: args.max_size_gb,
     };
+
+    if let Some(hub_url) = &args.hub {
+        let client = HubClient::new(hub_url)?;
+        let live = client.search(&filter).await?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&live)?);
+        } else if live.is_empty() {
+            println!("No live OpenWeight models found on discovery hub {hub_url}.");
+        } else {
+            let entries: Vec<CatalogEntry> = live.iter().map(|m| m.to_catalog_entry()).collect();
+            let refs: Vec<&CatalogEntry> = entries.iter().collect();
+            println!("Live OpenWeight swarms on {hub_url}:");
+            println!("{}", render_catalog_table(&refs));
+            for m in &live {
+                println!(
+                    "  * {} — {} live seeder(s), peers: [{}]",
+                    m.id,
+                    m.seeders,
+                    m.peers.join(", ")
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let catalog = load_merged_catalog(cfg, &args.catalog).await?;
     let results = catalog.search(&filter);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&results)?);
@@ -558,34 +635,74 @@ async fn cmd_get(
         .into());
     }
 
-    let catalog = load_merged_catalog(cfg, &args.catalog).await?;
-    let resolved_entry = catalog.get(&args.source).cloned();
-    let resolved_source = if let Some(entry) = &resolved_entry {
-        match &entry.magnet {
-            Some(m) if entry.is_downloadable() => {
-                if !as_json && !args.ndjson {
-                    println!(
-                        "Resolved OpenWeight catalog entry '{}' ({}, {})",
-                        entry.name,
-                        entry.license,
-                        format_bytes(entry.size_bytes)
-                    );
+    let mut resolved_torrent_bytes: Option<Vec<u8>> = None;
+    let mut initial_peers = args.peers.clone();
+
+    let (resolved_entry, resolved_source) = if let Some(hub_url) = &args.hub {
+        let client = HubClient::new(hub_url)?;
+        if let Some(discovered) = client.get_model(&args.source).await? {
+            if !as_json && !args.ndjson {
+                println!(
+                    "Discovered live OpenWeight model '{}' on {} ({} seeder(s), {}, {})",
+                    discovered.name,
+                    hub_url,
+                    discovered.seeders,
+                    discovered.license,
+                    format_bytes(discovered.size_bytes)
+                );
+            }
+            for p in &discovered.peers {
+                if let Ok(sock) = p.parse::<SocketAddr>() {
+                    if !initial_peers.contains(&sock) {
+                        initial_peers.push(sock);
+                    }
                 }
-                m.clone()
             }
-            _ => {
-                return Err(AppError::not_found(format!(
-                    "OpenWeight catalog entry '{}' is metadata-only and has no verified swarm magnet yet",
-                    entry.id
-                ))
-                .with_hint(
-                    "Add a verified community catalog (`modeltorrent catalog add <url-or-file>`) or pass a .torrent / magnet directly.",
-                )
-                .into());
+            if let Some(b64) = &discovered.torrent_b64 {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    resolved_torrent_bytes = Some(bytes);
+                }
             }
+            (Some(discovered.to_catalog_entry()), discovered.magnet)
+        } else {
+            return Err(AppError::not_found(format!(
+                "OpenWeight model '{}' not found on discovery hub {}",
+                args.source, hub_url
+            ))
+            .with_hint("Run `modeltorrent search --hub <url>` to list live swarms.")
+            .into());
         }
     } else {
-        args.source.clone()
+        let catalog = load_merged_catalog(cfg, &args.catalog).await?;
+        let entry = catalog.get(&args.source).cloned();
+        let src = if let Some(e) = &entry {
+            match &e.magnet {
+                Some(m) if e.is_downloadable() => {
+                    if !as_json && !args.ndjson {
+                        println!(
+                            "Resolved OpenWeight catalog entry '{}' ({}, {})",
+                            e.name,
+                            e.license,
+                            format_bytes(e.size_bytes)
+                        );
+                    }
+                    m.clone()
+                }
+                _ => {
+                    return Err(AppError::not_found(format!(
+                        "OpenWeight catalog entry '{}' is metadata-only and has no verified swarm magnet yet",
+                        e.id
+                    ))
+                    .with_hint(
+                        "Add a verified community catalog (`modeltorrent catalog add <url-or-file>`), query a live hub (`--hub <url>`), or pass a .torrent / magnet directly.",
+                    )
+                    .into());
+                }
+            }
+        } else {
+            args.source.clone()
+        };
+        (entry, src)
     };
 
     let output_dir = args.output.unwrap_or_else(|| cfg.download_dir.clone());
@@ -653,20 +770,20 @@ async fn cmd_get(
 
     // Leave `output_folder: None` so librqbit automatically isolates multi-file torrents into
     // `<output_dir>/<validated_torrent_name>` without colliding across downloads!
-    let handle = engine
-        .add_source(
-            &resolved_source,
-            DownloadOptions {
-                output_folder: None,
-                only_files_regex: args.only,
-                overwrite: args.overwrite,
-                paused: false,
-                disable_trackers: args.no_trackers,
-                initial_peers: args.peers,
-                trackers: None,
-            },
-        )
-        .await?;
+    let dl_opts = DownloadOptions {
+        output_folder: None,
+        only_files_regex: args.only,
+        overwrite: args.overwrite,
+        paused: false,
+        disable_trackers: args.no_trackers,
+        initial_peers,
+        trackers: None,
+    };
+    let handle = if let Some(bytes) = resolved_torrent_bytes {
+        engine.add_bytes(bytes, dl_opts).await?
+    } else {
+        engine.add_source(&resolved_source, dl_opts).await?
+    };
 
     let torrent_output_dir = handle.output_folder().to_path_buf();
 
@@ -845,6 +962,11 @@ async fn cmd_publish(
             AppError::usage("--ready-file requires --seed when using `publish`").into(),
         );
     }
+    if args.hub.is_some() && !args.seed {
+        return Err(
+            AppError::usage("--hub announcement requires --seed when using `publish`").into(),
+        );
+    }
     if args.license.trim().is_empty() {
         return Err(
             AppError::usage("--license must be a non-empty OpenWeight license identifier").into(),
@@ -986,11 +1108,59 @@ async fn cmd_publish(
         ModelTorrentEngine::wait_until_live(h, true, Duration::from_secs(120)).await?;
     }
 
+    let listen_port = engine.listen_port();
+    let slug = created
+        .name
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.', "-");
+
+    // Announce to Discovery Hub if `--hub` was provided (with background heartbeat while seeding).
+    let mut hub_announce_resp = None;
+    let mut heartbeat_task = None;
+    if let Some(hub_url) = &args.hub {
+        let client = HubClient::new(hub_url)?;
+        let peer_addr = args.advertise_peer.clone().or_else(|| {
+            listen_port.map(|p| format!("127.0.0.1:{p}"))
+        });
+        let torrent_b64 = if created.torrent_bytes.len() <= 1024 * 1024 {
+            Some(base64::engine::general_purpose::STANDARD.encode(&created.torrent_bytes))
+        } else {
+            None
+        };
+        let req = AnnounceRequest {
+            id: slug.clone(),
+            name: created.name.clone(),
+            family: args.family.clone().unwrap_or_else(|| "custom".into()),
+            parameters: args.params.clone().unwrap_or_else(|| "unknown".into()),
+            format: manifest
+                .as_ref()
+                .map(|m| m.format.to_string())
+                .unwrap_or_else(|| "gguf".into()),
+            quantization: manifest
+                .as_ref()
+                .and_then(|m| m.quantization.clone())
+                .or_else(|| args.quant.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            license: args.license.clone(),
+            size_bytes: manifest.as_ref().map(|m| m.total_bytes).unwrap_or(0),
+            infohash: created.infohash.clone(),
+            magnet: created.magnet_uri.clone(),
+            peer_addr,
+            seeder_id: args.seeder_id.clone(),
+            torrent_b64,
+            ttl_secs: None,
+        };
+        let resp = client.announce(&req).await?;
+        hub_announce_resp = Some(resp);
+        heartbeat_task = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let _ = client.announce(&req).await;
+            }
+        }));
+    }
+
     if args.register {
-        let slug = created
-            .name
-            .to_ascii_lowercase()
-            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.', "-");
         let entry = CatalogEntry {
             id: slug,
             name: created.name.clone(),
@@ -1015,7 +1185,6 @@ async fn cmd_publish(
         upsert_local_entry(&cfg.local_catalog_path(), entry)?;
     }
 
-    let listen_port = engine.listen_port();
     let payload = serde_json::json!({
         "status": if args.seed { "seeding" } else { "published" },
         "torrent": created,
@@ -1024,6 +1193,7 @@ async fn cmd_publish(
         "infohash": created.infohash,
         "magnet_uri": created.magnet_uri,
         "torrent_path": created.torrent_path,
+        "hub": hub_announce_resp,
     });
 
     if let Some(rf) = &args.ready_file {
@@ -1057,6 +1227,9 @@ async fn cmd_publish(
         Ok(())
     };
 
+    if let Some(hb) = heartbeat_task {
+        hb.abort();
+    }
     engine.stop().await;
     seed_result
 }
@@ -1145,12 +1318,87 @@ async fn cmd_seed(
     ModelTorrentEngine::wait_until_live(&handle, true, Duration::from_secs(120)).await?;
 
     let listen_port = engine.listen_port();
+
+    let mut hub_announce_resp = None;
+    let mut heartbeat_task = None;
+    if let Some(hub_url) = &args.hub {
+        let client = HubClient::new(hub_url)?;
+        let manifest_opt = if is_torrent_file {
+            args.data_dir
+                .as_deref()
+                .and_then(|d| crate::manifest::load_manifest(d).ok())
+                .map(|(_, m)| m)
+        } else {
+            crate::manifest::load_manifest(&target).ok().map(|(_, m)| m)
+        };
+        let model_name = manifest_opt
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                target
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| infohash.clone());
+        let slug = model_name
+            .to_ascii_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.', "-");
+        let peer_addr = args
+            .advertise_peer
+            .clone()
+            .or_else(|| listen_port.map(|p| format!("127.0.0.1:{p}")));
+        let req = AnnounceRequest {
+            id: slug,
+            name: model_name,
+            family: manifest_opt
+                .as_ref()
+                .and_then(|m| m.family.clone())
+                .unwrap_or_else(|| "custom".into()),
+            parameters: manifest_opt
+                .as_ref()
+                .and_then(|m| m.parameters.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            format: manifest_opt
+                .as_ref()
+                .map(|m| m.format.to_string())
+                .unwrap_or_else(|| "gguf".into()),
+            quantization: manifest_opt
+                .as_ref()
+                .and_then(|m| m.quantization.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            license: manifest_opt
+                .as_ref()
+                .map(|m| m.license.clone())
+                .unwrap_or_else(|| "Apache-2.0".into()),
+            size_bytes: manifest_opt
+                .as_ref()
+                .map(|m| m.total_bytes)
+                .unwrap_or_else(|| handle.stats().total_bytes),
+            infohash: infohash.clone(),
+            magnet: magnet_uri.clone(),
+            peer_addr,
+            seeder_id: args.seeder_id.clone(),
+            torrent_b64: None,
+            ttl_secs: None,
+        };
+        let resp = client.announce(&req).await?;
+        hub_announce_resp = Some(resp);
+        heartbeat_task = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let _ = client.announce(&req).await;
+            }
+        }));
+    }
+
     let ready_payload = serde_json::json!({
         "event": "ready",
         "status": "seeding",
         "infohash": infohash,
         "magnet_uri": magnet_uri,
         "listen_port": listen_port,
+        "hub": hub_announce_resp,
     });
 
     if let Some(rf) = &args.ready_file {
@@ -1171,6 +1419,9 @@ async fn cmd_seed(
     }
 
     let seed_result = wait_until_ctrl_c(&handle, as_json, args.ndjson, interactive).await;
+    if let Some(hb) = heartbeat_task {
+        hb.abort();
+    }
     engine.stop().await;
     seed_result
 }
@@ -1523,4 +1774,12 @@ fn cmd_completion(args: CompletionArgs) -> Result<()> {
     let mut cmd = Cli::command();
     generate(args.shell, &mut cmd, "modeltorrent", &mut std::io::stdout());
     Ok(())
+}
+
+async fn cmd_hub(args: HubArgs, as_json: bool) -> Result<()> {
+    match args.action {
+        HubAction::Serve { listen, ready_file } => {
+            serve_hub(listen, ready_file.as_deref(), as_json).await
+        }
+    }
 }

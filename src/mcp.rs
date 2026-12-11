@@ -12,6 +12,7 @@ use crate::catalog::{upsert_local_entry, CatalogEntry, ModelCatalog, SearchFilte
 use crate::config::AppConfig;
 use crate::docs::{build_schema, render_guide_text};
 use crate::engine::{inspect_torrent_bytes, EngineConfig, ModelTorrentEngine};
+use crate::hub::HubClient;
 use crate::manifest::{
     build_manifest, plan_publish, verify_directory, write_manifest, ManifestBuildOptions,
     ModelFormat,
@@ -152,6 +153,8 @@ pub struct SearchParams {
     /// Optional additional catalog JSON URLs or local file paths to include.
     #[serde(default)]
     pub catalog_sources: Vec<String>,
+    /// Optional live OpenWeight Discovery Hub URL (e.g. "http://127.0.0.1:8787") to query active swarms.
+    pub hub_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -221,13 +224,12 @@ pub struct PublishParams {
 impl ModelTorrentMcp {
     #[tool(
         name = "search_openweight_models",
-        description = "Search the OpenWeight model catalog by query, family, format (gguf/safetensors/onnx), quantization, license, or max size in GiB."
+        description = "Search the OpenWeight model catalog or a live Discovery Hub (--hub) by query, family, format (gguf/safetensors/onnx), quantization, license, or max size in GiB."
     )]
     async fn search_openweight_models(
         &self,
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let catalog = self.load_catalog(&params.catalog_sources).await?;
         let filter = SearchFilter {
             query: params.query,
             format: params.format,
@@ -236,8 +238,23 @@ impl ModelTorrentMcp {
             license: params.license,
             max_size_gb: params.max_size_gb,
         };
+        if let Some(hub_url) = &params.hub_url {
+            let client = HubClient::new(hub_url)
+                .map_err(|e| ErrorData::invalid_params(format!("invalid hub_url: {e}"), None))?;
+            let live = client.search(&filter).await.map_err(|e| {
+                ErrorData::internal_error(format!("failed to query discovery hub: {e}"), None)
+            })?;
+            return json_result(&serde_json::json!({
+                "source": "discovery_hub",
+                "hub_url": hub_url,
+                "count": live.len(),
+                "models": live,
+            }));
+        }
+        let catalog = self.load_catalog(&params.catalog_sources).await?;
         let results = catalog.search(&filter);
         json_result(&serde_json::json!({
+            "source": "catalog",
             "count": results.len(),
             "models": results,
         }))

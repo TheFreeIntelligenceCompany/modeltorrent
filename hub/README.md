@@ -28,5 +28,8 @@ format, or an id that duplicates another (ignoring case).
 
 ## Notes
 
+- `railway.json` deploys one replica, health-checked at `/v1/health`, so a
+  deployment whose allowlist fails to load never replaces the running one.
+
 - Run exactly one instance: the live seeder list is kept in memory.
 - A restart empties the list until seeders check in again (within ~3 minutes).

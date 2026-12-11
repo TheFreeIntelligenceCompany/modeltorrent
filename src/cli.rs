@@ -130,6 +130,14 @@ pub enum Command {
     )]
     Daemon(DaemonArgs),
 
+    /// Launch a persistent interactive terminal UI (TUI) for viewing and controlling OpenWeight torrents.
+    #[command(
+        visible_alias = "top",
+        visible_alias = "ui",
+        after_help = "EXAMPLES:\n  modeltorrent tui\n  modeltorrent top --daemon http://127.0.0.1:7878 --refresh-ms 1000"
+    )]
+    Tui(TuiArgs),
+
     /// Manage community OpenWeight catalog sources (JSON URLs or local files).
     Catalog(CatalogArgs),
 
@@ -548,6 +556,17 @@ pub enum McpAction {
 }
 
 #[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// Daemon control API URL (defaults to http://127.0.0.1:<daemon_port> from config).
+    #[arg(long, env = "MODELTORRENT_DAEMON_URL")]
+    pub daemon: Option<String>,
+
+    /// UI telemetry poll interval in milliseconds (250–10000).
+    #[arg(long, default_value_t = 1000)]
+    pub refresh_ms: u64,
+}
+
+#[derive(Debug, Args)]
 pub struct SchemaArgs {
     /// Optional subcommand name to filter the schema to (e.g. "get", "publish", "mcp").
     #[arg(long)]
@@ -612,6 +631,16 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Rm(args) => cmd_rm(&cfg, args, cli.json),
         Command::Config(args) => cmd_config(&mut cfg, cli.config.as_deref(), args, cli.json),
         Command::Daemon(args) => cmd_daemon(&cfg, args, cli.json).await,
+        Command::Tui(args) => {
+            let daemon_url = args
+                .daemon
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.daemon_port));
+            crate::tui::run_tui(crate::tui::TuiOptions {
+                daemon_url,
+                refresh_ms: args.refresh_ms,
+            })
+            .await
+        }
         Command::Catalog(args) => {
             cmd_catalog(&mut cfg, cli.config.as_deref(), args, cli.json).await
         }

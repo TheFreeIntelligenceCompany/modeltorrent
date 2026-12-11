@@ -11,4 +11,5 @@ pub mod error;
 pub mod hub;
 pub mod manifest;
 pub mod mcp;
+pub mod tui;
 pub mod ui;

@@ -86,12 +86,16 @@ fn mcp_stdio_end_to_end_handshake_and_tools() {
     );
     let list_resp = read_jsonrpc(&mut reader);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9, "expected 9 MCP tools, got {}", tools.len());
+    assert_eq!(tools.len(), 13, "expected 13 MCP tools, got {}", tools.len());
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"search_openweight_models"));
     assert!(names.contains(&"verify_openweight_model"));
     assert!(names.contains(&"publish_openweight_model"));
     assert!(names.contains(&"get_cli_guide"));
+    assert!(names.contains(&"get_model_path"));
+    assert!(names.contains(&"daemon_status"));
+    assert!(names.contains(&"daemon_download_model"));
+    assert!(names.contains(&"daemon_control_transfer"));
 
     // 3. Call search_openweight_models
     send_jsonrpc(

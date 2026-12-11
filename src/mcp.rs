@@ -9,7 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{upsert_local_entry, CatalogEntry, ModelCatalog, SearchFilter};
-use crate::config::AppConfig;
+use crate::config::{resolve_local_model, AppConfig};
+use crate::daemon::{DaemonAddRequest, DaemonClient};
 use crate::docs::{build_schema, render_guide_text};
 use crate::engine::{inspect_torrent_bytes, EngineConfig, ModelTorrentEngine};
 use crate::hub::HubClient;
@@ -73,6 +74,26 @@ pub fn mcp_tool_catalog() -> Vec<McpToolSummary> {
             name: "get_cli_guide",
             read_only: true,
             description: "Return the full self-documenting ModelTorrent CLI quickstart cookbook and machine-readable command/exit-code schema.",
+        },
+        McpToolSummary {
+            name: "get_model_path",
+            read_only: true,
+            description: "Resolve the local filesystem directory and primary weight file (.gguf/.safetensors/.onnx) for a model inside models_dir.",
+        },
+        McpToolSummary {
+            name: "daemon_status",
+            read_only: true,
+            description: "Query the running ModelTorrent background daemon for active swarms, speeds, peer counts, and transfer progress.",
+        },
+        McpToolSummary {
+            name: "daemon_download_model",
+            read_only: false,
+            description: "Queue an asynchronous OpenWeight model download in the running ModelTorrent daemon (from magnet, .torrent, or Discovery Hub ID).",
+        },
+        McpToolSummary {
+            name: "daemon_control_transfer",
+            read_only: false,
+            description: "Control the running ModelTorrent daemon: pause or resume a torrent by ID, or rescan models_dir to auto-seed new models.",
         },
     ]
 }
@@ -220,6 +241,45 @@ pub struct PublishParams {
     pub register: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ModelPathParams {
+    /// Model directory or filename inside models_dir.
+    pub name: String,
+    /// Optional models_dir override.
+    pub models_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct DaemonUrlParams {
+    /// Optional daemon control URL override (defaults to http://127.0.0.1:<daemon_port>).
+    pub daemon_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DaemonDownloadParams {
+    /// Magnet URI, local .torrent file, HTTP(S) .torrent URL, or Discovery Hub model ID.
+    pub source: String,
+    /// Optional Discovery Hub URL override.
+    pub hub_url: Option<String>,
+    /// Optional regex to selectively download matching files.
+    pub only_files_regex: Option<String>,
+    /// Optional explicit initial peers ("ip:port").
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Optional daemon control URL override.
+    pub daemon_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DaemonControlParams {
+    /// Action: "pause", "resume", or "rescan".
+    pub action: String,
+    /// Numeric torrent ID (required for "pause" and "resume").
+    pub id: Option<usize>,
+    /// Optional daemon control URL override.
+    pub daemon_url: Option<String>,
+}
+
 #[tool_router(server_handler)]
 impl ModelTorrentMcp {
     #[tool(
@@ -318,7 +378,7 @@ impl ModelTorrentMcp {
         let dir = params
             .dir
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.cfg.download_dir.clone());
+            .unwrap_or_else(|| self.cfg.models_dir.clone());
         let mut items = Vec::new();
         if dir.exists() {
             let entries = std::fs::read_dir(&dir).map_err(|e| {
@@ -576,8 +636,11 @@ impl ModelTorrentMcp {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "config_path": config_file,
-            "download_dir": self.cfg.download_dir,
+            "models_dir": self.cfg.models_dir,
+            "download_dir": self.cfg.models_dir,
             "state_dir": self.cfg.state_dir,
+            "default_hub": self.cfg.default_hub,
+            "daemon_port": self.cfg.daemon_port,
             "indexed_openweight_models": catalog.all().len(),
             "default_trackers": self.cfg.trackers.len(),
             "tcp_bind_ok": tcp_bind_ok,
@@ -593,6 +656,122 @@ impl ModelTorrentMcp {
             "guide": render_guide_text(),
             "schema": build_schema(),
         }))
+    }
+
+    #[tool(
+        name = "get_model_path",
+        description = "Resolve the local filesystem directory and primary weight file (.gguf/.safetensors/.onnx) for a model inside models_dir."
+    )]
+    async fn get_model_path(
+        &self,
+        Parameters(params): Parameters<ModelPathParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let base = params
+            .models_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cfg.models_dir.clone());
+        let (model_dir, primary_weight) = resolve_local_model(&base, &params.name)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        json_result(&serde_json::json!({
+            "name": params.name,
+            "model_dir": model_dir,
+            "primary_weight": primary_weight,
+        }))
+    }
+
+    #[tool(
+        name = "daemon_status",
+        description = "Query the running ModelTorrent background daemon for active swarms, speeds, peer counts, and transfer progress."
+    )]
+    async fn daemon_status(
+        &self,
+        Parameters(params): Parameters<DaemonUrlParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
+        let client = DaemonClient::new(&url)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let st = client
+            .status()
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        json_result(&st)
+    }
+
+    #[tool(
+        name = "daemon_download_model",
+        description = "Queue an asynchronous OpenWeight model download in the running ModelTorrent daemon (from magnet, .torrent, or Discovery Hub ID)."
+    )]
+    async fn daemon_download_model(
+        &self,
+        Parameters(params): Parameters<DaemonDownloadParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
+        let client = DaemonClient::new(&url)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let mut parsed_peers = Vec::new();
+        for p in &params.peers {
+            let sock = p.parse().map_err(|_| {
+                ErrorData::invalid_params(format!("invalid peer SocketAddr '{p}'"), None)
+            })?;
+            parsed_peers.push(sock);
+        }
+        let resp = client
+            .add_torrent(&DaemonAddRequest {
+                source: params.source,
+                hub_url: params.hub_url.or_else(|| self.cfg.default_hub.clone()),
+                only_files_regex: params.only_files_regex,
+                peers: parsed_peers,
+                overwrite: false,
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        json_result(&resp)
+    }
+
+    #[tool(
+        name = "daemon_control_transfer",
+        description = "Control the running ModelTorrent daemon: pause or resume a torrent by ID, or rescan models_dir to auto-seed new models."
+    )]
+    async fn daemon_control_transfer(
+        &self,
+        Parameters(params): Parameters<DaemonControlParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
+        let client = DaemonClient::new(&url)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        match params.action.as_str() {
+            "pause" => {
+                let id = params.id.ok_or_else(|| {
+                    ErrorData::invalid_params("id is required for action 'pause'", None)
+                })?;
+                let resp = client
+                    .pause(id)
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                json_result(&resp)
+            }
+            "resume" => {
+                let id = params.id.ok_or_else(|| {
+                    ErrorData::invalid_params("id is required for action 'resume'", None)
+                })?;
+                let resp = client
+                    .resume(id)
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                json_result(&resp)
+            }
+            "rescan" => {
+                let resp = client
+                    .rescan()
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                json_result(&resp)
+            }
+            other => Err(ErrorData::invalid_params(
+                format!("unknown daemon action '{other}' (expected pause, resume, or rescan)"),
+                None,
+            )),
+        }
     }
 }
 

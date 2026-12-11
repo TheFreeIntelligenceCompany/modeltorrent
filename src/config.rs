@@ -5,6 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// Default public OpenWeight-friendly BitTorrent trackers (UDP & HTTPS).
+pub const DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "https://tracker.tamersunion.org:443/announce",
+];
+
+/// Default loopback port for the local `modeltorrent daemon` control API.
+pub const DEFAULT_DAEMON_PORT: u16 = 7878;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically write `data` to `dest` via a unique same-directory temporary file created with
@@ -71,25 +82,38 @@ pub fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<()> {
     )
 }
 
-/// Default public OpenWeight-friendly BitTorrent trackers (UDP & HTTPS).
-pub const DEFAULT_TRACKERS: &[&str] = &[
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "https://tracker.tamersunion.org:443/announce",
-];
+fn default_daemon_port() -> u16 {
+    DEFAULT_DAEMON_PORT
+}
 
 /// Persistent configuration for ModelTorrent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Default directory where downloaded OpenWeight models are stored.
-    pub download_dir: PathBuf,
+    /// Unified shared folder where OpenWeight models are stored, served, and auto-seeded.
+    #[serde(alias = "download_dir")]
+    pub models_dir: PathBuf,
     /// Directory for session persistence (fastresume, DHT state, local catalog).
     pub state_dir: PathBuf,
     /// Default trackers added when publishing new OpenWeight model torrents.
     pub trackers: Vec<String>,
     /// Additional community OpenWeight catalog feed URLs or local JSON paths.
+    #[serde(default)]
     pub catalog_sources: Vec<String>,
+    /// Optional default OpenWeight Discovery Hub URL (overridden by `--hub` / `MODELTORRENT_HUB`).
+    #[serde(default)]
+    pub default_hub: Option<String>,
+    /// Optional default download rate cap (e.g. "50M").
+    #[serde(default)]
+    pub default_max_down: Option<String>,
+    /// Optional default upload rate cap (e.g. "20M").
+    #[serde(default)]
+    pub default_max_up: Option<String>,
+    /// Optional default target upload/download share ratio.
+    #[serde(default)]
+    pub default_ratio: Option<f64>,
+    /// Loopback port for the local `modeltorrent daemon` control API.
+    #[serde(default = "default_daemon_port")]
+    pub daemon_port: u16,
 }
 
 impl AppConfig {
@@ -99,17 +123,26 @@ impl AppConfig {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let download_dir = dirs::download_dir()
-            .map(|d| d.join("modeltorrent"))
-            .unwrap_or_else(|| base_data.join("modeltorrent").join("models"));
+        let models_dir = std::env::var_os("MODELTORRENT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .map(|h| h.join("ModelTorrent"))
+                    .unwrap_or_else(|| base_data.join("modeltorrent").join("models"))
+            });
 
         let state_dir = base_data.join("modeltorrent").join("state");
 
         Self {
-            download_dir,
+            models_dir,
             state_dir,
             trackers: DEFAULT_TRACKERS.iter().map(|s| (*s).to_string()).collect(),
             catalog_sources: Vec::new(),
+            default_hub: None,
+            default_max_down: None,
+            default_max_up: None,
+            default_ratio: None,
+            daemon_port: DEFAULT_DAEMON_PORT,
         }
     }
 
@@ -127,9 +160,14 @@ impl AppConfig {
         self.state_dir.join("local_catalog.json")
     }
 
-    /// Return the path to the BitTorrent session persistence directory.
+    /// Return the path to the BitTorrent session persistence directory (owned by `daemon`).
     pub fn session_persistence_dir(&self) -> PathBuf {
         self.state_dir.join("session")
+    }
+
+    /// Return the loopback control URL for the local daemon.
+    pub fn daemon_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.daemon_port)
     }
 
     /// Load configuration from disk, falling back to defaults if not yet created.
@@ -141,16 +179,19 @@ impl AppConfig {
         Self::load_from(&path)
     }
 
-    /// Load configuration from an explicit file path.
+    /// Load configuration from an explicit file path (applying `MODELTORRENT_DIR` env override if set).
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse config file {}", path.display()))?;
+        if let Some(env_dir) = std::env::var_os("MODELTORRENT_DIR") {
+            cfg.models_dir = PathBuf::from(env_dir);
+        }
         Ok(cfg)
     }
 
-    /// Persist configuration to disk.
+    /// Persist configuration to disk atomically.
     pub fn save(&self) -> Result<()> {
         let path = Self::config_file_path();
         self.save_to(&path)
@@ -163,10 +204,54 @@ impl AppConfig {
     }
 }
 
+/// Resolve a model directory (and optionally its primary weight file) inside `models_dir`.
+/// Rejects path traversal components (`..`, absolute paths, separators).
+pub fn resolve_local_model(models_dir: &Path, name: &str) -> Result<(PathBuf, Option<PathBuf>)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        anyhow::bail!("invalid model name '{name}': must be a single directory or filename inside models_dir");
+    }
+
+    let candidate = models_dir.join(trimmed);
+    if !candidate.exists() {
+        anyhow::bail!(
+            "model '{trimmed}' not found in {}",
+            models_dir.display()
+        );
+    }
+
+    if candidate.is_file() {
+        return Ok((candidate.clone(), Some(candidate)));
+    }
+
+    // Locate the largest recognized OpenWeight weight file (.gguf, .safetensors, .onnx) inside the dir.
+    let mut best_weight: Option<(u64, PathBuf)> = None;
+    for entry in walkdir::WalkDir::new(&candidate).follow_links(false) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let ext = entry
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("gguf" | "safetensors" | "onnx")) {
+            let size = entry.metadata()?.len();
+            if best_weight.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
+                best_weight = Some((size, entry.path().to_path_buf()));
+            }
+        }
+    }
+
+    Ok((candidate, best_weight.map(|(_, p)| p)))
+}
+
 /// Choose an optimal BitTorrent piece size (power of two, bytes) for large OpenWeight models.
-///
-/// OpenWeight checkpoints range from a few hundred MB to 400+ GB; larger piece sizes keep
-/// `.torrent` metadata compact while preserving fast parallel verification and streaming.
 pub fn recommended_piece_length(total_bytes: u64) -> u32 {
     const KIB: u32 = 1024;
     const MIB: u32 = 1024 * KIB;
@@ -211,6 +296,7 @@ pub fn parse_rate_bps(input: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn piece_length_scales_with_model_size() {
@@ -240,11 +326,26 @@ mod tests {
         assert!(parse_rate_bps("-5M").is_err());
     }
 
+    #[test]
+    fn resolve_local_model_finds_primary_weight_and_blocks_traversal() {
+        let dir = tempdir().unwrap();
+        let m = dir.path().join("qwen-7b");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join("config.json"), b"{}").unwrap();
+        std::fs::write(m.join("qwen-7b-Q4_K_M.gguf"), b"GGUF\x03\x00\x00\x00weights").unwrap();
+
+        let (root, weight) = resolve_local_model(dir.path(), "qwen-7b").unwrap();
+        assert_eq!(root, m);
+        assert_eq!(weight.unwrap(), m.join("qwen-7b-Q4_K_M.gguf"));
+
+        assert!(resolve_local_model(dir.path(), "../etc").is_err());
+        assert!(resolve_local_model(dir.path(), "a/b").is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn atomic_write_does_not_clobber_planted_tmp_symlink() {
         use std::os::unix::fs::symlink;
-        use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
         let victim = dir.path().join("victim.txt");

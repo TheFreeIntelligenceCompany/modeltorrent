@@ -180,13 +180,58 @@ pub fn build_schema() -> CliSchema {
             CommandSpec {
                 name: "list",
                 aliases: &["ls"],
-                summary: "List locally downloaded OpenWeight models and manifest status.",
+                summary: "List locally downloaded OpenWeight models, sizes, and manifest status in models_dir.",
                 mutates_disk: false,
                 network: false,
                 args: vec![
-                    ArgSpec { name: "dir", flag: Some("--dir"), value_type: "path", required: false, default: Some("<download_dir>"), description: "Directory to inspect." },
+                    ArgSpec { name: "dir", flag: Some("--dir"), value_type: "path", required: false, default: Some("<models_dir>"), description: "Directory to inspect." },
                 ],
                 example: "modeltorrent list --json",
+            },
+            CommandSpec {
+                name: "path",
+                aliases: &[],
+                summary: "Print the local directory or primary weight file (--weight) for a model inside models_dir.",
+                mutates_disk: false,
+                network: false,
+                args: vec![
+                    ArgSpec { name: "name", flag: None, value_type: "string", required: true, default: None, description: "Model name inside models_dir." },
+                    ArgSpec { name: "weight", flag: Some("--weight"), value_type: "bool", required: false, default: Some("false"), description: "Return primary .gguf/.safetensors/.onnx file path." },
+                ],
+                example: "modeltorrent path my-openweight-model --weight",
+            },
+            CommandSpec {
+                name: "rm",
+                aliases: &["remove"],
+                summary: "Remove a locally stored OpenWeight model from models_dir.",
+                mutates_disk: true,
+                network: false,
+                args: vec![
+                    ArgSpec { name: "name", flag: None, value_type: "string", required: true, default: None, description: "Model name inside models_dir." },
+                ],
+                example: "modeltorrent rm my-openweight-model",
+            },
+            CommandSpec {
+                name: "config",
+                aliases: &[],
+                summary: "Show, set, or unset persistent config (models-dir, hub, max-down, max-up, ratio, daemon-port).",
+                mutates_disk: true,
+                network: false,
+                args: vec![
+                    ArgSpec { name: "action", flag: None, value_type: "show|set|unset", required: true, default: None, description: "Configuration operation." },
+                ],
+                example: "modeltorrent config set models-dir ~/ModelTorrent",
+            },
+            CommandSpec {
+                name: "daemon",
+                aliases: &[],
+                summary: "Run or control the persistent background daemon (auto-seeds models_dir + loopback control API).",
+                mutates_disk: true,
+                network: true,
+                args: vec![
+                    ArgSpec { name: "action", flag: None, value_type: "start|status|add|pause|resume|rescan", required: true, default: None, description: "Daemon lifecycle or control subcommand." },
+                ],
+                example: "modeltorrent daemon start --hub http://127.0.0.1:8787",
             },
             CommandSpec {
                 name: "catalog",

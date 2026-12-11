@@ -1,0 +1,746 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use librqbit::ManagedTorrent;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{snapshot_stats, DownloadOptions, EngineConfig, ModelTorrentEngine, TransferSnapshot};
+use crate::hub::{AnnounceRequest, HubClient};
+use crate::manifest::{detect_format, load_manifest, ModelFormat};
+
+/// Configuration for running the persistent ModelTorrent background daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub models_dir: PathBuf,
+    pub persistence_dir: Option<PathBuf>,
+    pub control_addr: SocketAddr,
+    pub bt_listen_addr: SocketAddr,
+    pub disable_dht: bool,
+    pub disable_trackers: bool,
+    pub enable_upnp: bool,
+    pub auto_seed: bool,
+    pub hub_url: Option<String>,
+    pub advertise_peer: Option<String>,
+    pub seeder_id: Option<String>,
+    pub download_limit_bps: Option<u64>,
+    pub upload_limit_bps: Option<u64>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            models_dir: PathBuf::from("."),
+            persistence_dir: None,
+            control_addr: SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                crate::config::DEFAULT_DAEMON_PORT,
+            ),
+            bt_listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 6881),
+            disable_dht: false,
+            disable_trackers: false,
+            enable_upnp: true,
+            auto_seed: true,
+            hub_url: None,
+            advertise_peer: None,
+            seeder_id: None,
+            download_limit_bps: None,
+            upload_limit_bps: None,
+        }
+    }
+}
+
+/// Snapshot of a single torrent managed by the ModelTorrent daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonTorrentInfo {
+    pub id: usize,
+    pub name: String,
+    pub infohash: String,
+    pub magnet_uri: String,
+    pub output_folder: PathBuf,
+    pub stats: TransferSnapshot,
+}
+
+/// Overall status returned by `GET /v1/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub ok: bool,
+    pub uptime_secs: u64,
+    pub models_dir: PathBuf,
+    pub bt_listen_port: Option<u16>,
+    pub hub_url: Option<String>,
+    pub torrent_count: usize,
+    pub torrents: Vec<DaemonTorrentInfo>,
+}
+
+/// Request payload for `POST /v1/torrents/add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonAddRequest {
+    /// Magnet URI, local `.torrent` path, HTTP(S) `.torrent` URL, or Discovery Hub model ID.
+    pub source: String,
+    /// Optional Discovery Hub URL override for resolving a model ID.
+    pub hub_url: Option<String>,
+    /// Optional regex to download only matching files.
+    pub only_files_regex: Option<String>,
+    /// Optional explicit initial peers (`ip:port`).
+    #[serde(default)]
+    pub peers: Vec<SocketAddr>,
+    /// Allow overwriting existing files (default: false).
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Response payload for `POST /v1/torrents/add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonAddResponse {
+    pub ok: bool,
+    pub torrent: DaemonTorrentInfo,
+}
+
+/// Response payload for `POST /v1/torrents/rescan`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RescanResponse {
+    pub ok: bool,
+    pub newly_seeded: Vec<String>,
+    pub total_torrents: usize,
+}
+
+struct ManagedEntry {
+    id: usize,
+    name: String,
+    infohash: String,
+    magnet_uri: String,
+    handle: Arc<ManagedTorrent>,
+    announce_req: Option<AnnounceRequest>,
+}
+
+/// Shared runtime state for the running ModelTorrent daemon.
+#[derive(Clone)]
+pub struct DaemonState {
+    started_at: Instant,
+    cfg: DaemonConfig,
+    engine: Arc<ModelTorrentEngine>,
+    entries: Arc<RwLock<Vec<ManagedEntry>>>,
+}
+
+impl DaemonState {
+    /// Start the BitTorrent engine and optionally auto-seed all OpenWeight models in `models_dir`.
+    pub async fn start(cfg: DaemonConfig) -> Result<Self> {
+        std::fs::create_dir_all(&cfg.models_dir).with_context(|| {
+            format!(
+                "failed to create models_dir {}",
+                cfg.models_dir.display()
+            )
+        })?;
+
+        let engine = ModelTorrentEngine::start(EngineConfig {
+            output_dir: cfg.models_dir.clone(),
+            persistence_dir: cfg.persistence_dir.clone(),
+            disable_dht: cfg.disable_dht,
+            disable_trackers: cfg.disable_trackers,
+            enable_upnp: cfg.enable_upnp,
+            listen_addr: Some(cfg.bt_listen_addr),
+            download_limit_bps: cfg.download_limit_bps,
+            upload_limit_bps: cfg.upload_limit_bps,
+        })
+        .await?;
+
+        let state = Self {
+            started_at: Instant::now(),
+            cfg,
+            engine: Arc::new(engine),
+            entries: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        if state.cfg.auto_seed {
+            let _ = state.scan_and_auto_seed().await;
+        }
+
+        Ok(state)
+    }
+
+    pub fn bt_listen_port(&self) -> Option<u16> {
+        self.engine.listen_port()
+    }
+
+    /// Scan `models_dir` and auto-seed every subdirectory containing OpenWeight weights or `modeltorrent.json`.
+    pub async fn scan_and_auto_seed(&self) -> Result<Vec<String>> {
+        let mut newly_seeded = Vec::new();
+        if !self.cfg.models_dir.exists() {
+            return Ok(newly_seeded);
+        }
+
+        let mut candidates = Vec::new();
+        for entry in std::fs::read_dir(&self.cfg.models_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if is_openweight_model_dir(&path) {
+                candidates.push(path);
+            }
+        }
+        candidates.sort();
+
+        for dir in candidates {
+            let dir_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model")
+                .to_string();
+
+            // Skip if already managed by this daemon.
+            let already_managed = {
+                let guard = self.entries.read().unwrap();
+                guard.iter().any(|e| e.name == dir_name)
+            };
+            if already_managed {
+                continue;
+            }
+
+            let trackers = if self.cfg.disable_trackers {
+                Vec::new()
+            } else {
+                crate::config::DEFAULT_TRACKERS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            };
+
+            let (created, handle_opt) = match self
+                .engine
+                .create_and_optionally_seed(&dir, Some(&dir_name), trackers, None, None, true)
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::warn!("auto-seed skipped '{}': {e}", dir.display());
+                    continue;
+                }
+            };
+
+            let Some(handle) = handle_opt else { continue };
+            if let Err(e) =
+                ModelTorrentEngine::wait_until_live(&handle, true, Duration::from_secs(60)).await
+            {
+                tracing::warn!("auto-seed '{}' failed to become live: {e}", dir.display());
+                continue;
+            }
+
+            let announce_req = self.build_announce_req(&dir, &created);
+            if let (Some(hub_url), Some(req)) = (&self.cfg.hub_url, &announce_req) {
+                if let Ok(client) = HubClient::new(hub_url) {
+                    if let Err(e) = client.announce(req).await {
+                        tracing::warn!("hub announce failed for '{}': {e}", created.name);
+                    }
+                }
+            }
+
+            {
+                let mut guard = self.entries.write().unwrap();
+                let next_id = guard.len();
+                guard.push(ManagedEntry {
+                    id: next_id,
+                    name: created.name.clone(),
+                    infohash: created.infohash.clone(),
+                    magnet_uri: created.magnet_uri.clone(),
+                    handle,
+                    announce_req,
+                });
+            }
+            newly_seeded.push(dir_name);
+        }
+
+        Ok(newly_seeded)
+    }
+
+    fn build_announce_req(
+        &self,
+        dir: &Path,
+        created: &crate::engine::CreatedModelTorrent,
+    ) -> Option<AnnounceRequest> {
+        let manifest_opt = load_manifest(dir).ok().map(|(_, m)| m);
+        let slug = created
+            .name
+            .to_ascii_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.', "-");
+        let peer_addr = self
+            .cfg
+            .advertise_peer
+            .clone()
+            .or_else(|| self.bt_listen_port().map(|p| format!("127.0.0.1:{p}")));
+        let torrent_b64 = if created.torrent_bytes.len() <= 1024 * 1024 {
+            Some(base64::engine::general_purpose::STANDARD.encode(&created.torrent_bytes))
+        } else {
+            None
+        };
+
+        Some(AnnounceRequest {
+            id: slug,
+            name: created.name.clone(),
+            family: manifest_opt
+                .as_ref()
+                .and_then(|m| m.family.clone())
+                .unwrap_or_else(|| "custom".into()),
+            parameters: manifest_opt
+                .as_ref()
+                .and_then(|m| m.parameters.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            format: manifest_opt
+                .as_ref()
+                .map(|m| m.format.to_string())
+                .unwrap_or_else(|| "gguf".into()),
+            quantization: manifest_opt
+                .as_ref()
+                .and_then(|m| m.quantization.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            license: manifest_opt
+                .as_ref()
+                .map(|m| m.license.clone())
+                .unwrap_or_else(|| "Apache-2.0".into()),
+            size_bytes: manifest_opt.as_ref().map(|m| m.total_bytes).unwrap_or(0),
+            infohash: created.infohash.clone(),
+            magnet: created.magnet_uri.clone(),
+            peer_addr,
+            seeder_id: self.cfg.seeder_id.clone(),
+            torrent_b64,
+            ttl_secs: None,
+        })
+    }
+
+    pub fn status_snapshot(&self) -> DaemonStatus {
+        let guard = self.entries.read().unwrap();
+        let torrents: Vec<DaemonTorrentInfo> = guard
+            .iter()
+            .map(|e| DaemonTorrentInfo {
+                id: e.id,
+                name: e.name.clone(),
+                infohash: e.infohash.clone(),
+                magnet_uri: e.magnet_uri.clone(),
+                output_folder: e.handle.output_folder().to_path_buf(),
+                stats: snapshot_stats(&e.handle),
+            })
+            .collect();
+
+        DaemonStatus {
+            ok: true,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            models_dir: self.cfg.models_dir.clone(),
+            bt_listen_port: self.bt_listen_port(),
+            hub_url: self.cfg.hub_url.clone(),
+            torrent_count: torrents.len(),
+            torrents,
+        }
+    }
+
+    pub async fn stop(&self) {
+        self.engine.session().stop().await;
+    }
+}
+
+fn is_openweight_model_dir(dir: &Path) -> bool {
+    if dir.join(crate::manifest::MANIFEST_FILENAME).exists() {
+        return true;
+    }
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if let Some(s) = e.file_name().to_str() {
+                names.push(s.to_string());
+            }
+        }
+    }
+    detect_format(&names) != ModelFormat::Unknown
+}
+
+/// Build the local loopback control API router for the daemon.
+pub fn build_daemon_router(state: DaemonState) -> Router {
+    Router::new()
+        .route("/v1/status", get(handle_status))
+        .route("/v1/torrents/add", post(handle_add))
+        .route("/v1/torrents/rescan", post(handle_rescan))
+        .route("/v1/torrents/{id}/pause", post(handle_pause))
+        .route("/v1/torrents/{id}/resume", post(handle_resume))
+        .with_state(state)
+}
+
+/// Start the ModelTorrent daemon (engine + auto-seed + hub heartbeats + control API) until Ctrl-C.
+pub async fn run_daemon(
+    cfg: DaemonConfig,
+    ready_file: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    let state = DaemonState::start(cfg.clone()).await?;
+    let listener = tokio::net::TcpListener::bind(cfg.control_addr)
+        .await
+        .with_context(|| format!("failed to bind daemon control API on {}", cfg.control_addr))?;
+    let bound_control = listener.local_addr()?;
+
+    // Periodic Discovery Hub heartbeat task for all seeded models.
+    let hb_state = state.clone();
+    let hb_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Some(hub_url) = &hb_state.cfg.hub_url {
+                if let Ok(client) = HubClient::new(hub_url) {
+                    let reqs: Vec<AnnounceRequest> = {
+                        let guard = hb_state.entries.read().unwrap();
+                        guard
+                            .iter()
+                            .filter_map(|e| e.announce_req.clone())
+                            .collect()
+                    };
+                    for req in reqs {
+                        let _ = client.announce(&req).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let snap = state.status_snapshot();
+    let ready_payload = serde_json::json!({
+        "status": "running",
+        "control_addr": bound_control.to_string(),
+        "control_port": bound_control.port(),
+        "bt_listen_port": snap.bt_listen_port,
+        "models_dir": snap.models_dir,
+        "auto_seeded_count": snap.torrent_count,
+    });
+    if let Some(rf) = ready_file {
+        crate::config::atomic_write_bytes(
+            rf,
+            serde_json::to_string_pretty(&ready_payload)?.as_bytes(),
+        )?;
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&ready_payload)?);
+    } else {
+        println!("ModelTorrent Daemon running:");
+        println!("  Control API : http://{bound_control}");
+        println!("  Models Dir  : {}", snap.models_dir.display());
+        if let Some(p) = snap.bt_listen_port {
+            println!("  BT Port     : {p}");
+        }
+        println!("  Auto-seeded : {} OpenWeight model(s)", snap.torrent_count);
+        if let Some(hub) = &snap.hub_url {
+            println!("  DiscoveryHub: {hub}");
+        }
+        println!("  Press Ctrl+C to stop daemon gracefully.");
+    }
+
+    let app = build_daemon_router(state.clone());
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .context("daemon control API error")?;
+
+    hb_task.abort();
+    state.stop().await;
+    Ok(())
+}
+
+async fn handle_status(State(state): State<DaemonState>) -> Json<DaemonStatus> {
+    Json(state.status_snapshot())
+}
+
+async fn handle_rescan(
+    State(state): State<DaemonState>,
+) -> std::result::Result<Json<RescanResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let newly_seeded = state.scan_and_auto_seed().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let total_torrents = state.entries.read().unwrap().len();
+    Ok(Json(RescanResponse {
+        ok: true,
+        newly_seeded,
+        total_torrents,
+    }))
+}
+
+async fn handle_add(
+    State(state): State<DaemonState>,
+    Json(req): Json<DaemonAddRequest>,
+) -> std::result::Result<Json<DaemonAddResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let mut initial_peers = req.peers.clone();
+    let mut resolved_bytes: Option<Vec<u8>> = None;
+    let mut resolved_source = req.source.clone();
+    let mut display_name = req.source.clone();
+    let mut infohash = String::new();
+    let mut magnet_uri = req.source.clone();
+
+    let hub_url = req.hub_url.clone().or_else(|| state.cfg.hub_url.clone());
+    let local_path = Path::new(&req.source);
+    let is_direct = req.source.starts_with("magnet:")
+        || req.source.starts_with("http://")
+        || req.source.starts_with("https://")
+        || local_path.is_file();
+
+    if !is_direct {
+        if let Some(hub) = &hub_url {
+            let client = HubClient::new(hub).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+            if let Some(found) = client.get_model(&req.source).await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })? {
+                display_name = found.name.clone();
+                infohash = found.infohash.clone();
+                magnet_uri = found.magnet.clone();
+                resolved_source = found.magnet.clone();
+                for p in &found.peers {
+                    if let Ok(sock) = p.parse::<SocketAddr>() {
+                        if !initial_peers.contains(&sock) {
+                            initial_peers.push(sock);
+                        }
+                    }
+                }
+                if let Some(b64) = &found.torrent_b64 {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        resolved_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+    } else if local_path.is_file() {
+        let bytes = std::fs::read(local_path).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+        if let Ok(insp) = crate::engine::inspect_torrent_bytes(&bytes) {
+            display_name = insp.name;
+            infohash = insp.infohash;
+            magnet_uri = insp.magnet_uri;
+        }
+        resolved_bytes = Some(bytes);
+    }
+
+    let dl_opts = DownloadOptions {
+        output_folder: None,
+        only_files_regex: req.only_files_regex,
+        overwrite: req.overwrite,
+        paused: false,
+        disable_trackers: state.cfg.disable_trackers,
+        initial_peers,
+        trackers: None,
+    };
+
+    let handle = if let Some(bytes) = resolved_bytes {
+        state.engine.add_bytes(bytes, dl_opts).await
+    } else {
+        state.engine.add_source(&resolved_source, dl_opts).await
+    }
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if infohash.is_empty() {
+        infohash = handle.info_hash().as_string();
+    }
+    if !magnet_uri.starts_with("magnet:") {
+        magnet_uri = crate::engine::build_magnet_uri(&infohash, Some(&display_name), &[]);
+    }
+
+    let output_folder = handle.output_folder().to_path_buf();
+    let stats = snapshot_stats(&handle);
+    let id = {
+        let mut guard = state.entries.write().unwrap();
+        let next_id = guard.len();
+        guard.push(ManagedEntry {
+            id: next_id,
+            name: display_name.clone(),
+            infohash: infohash.clone(),
+            magnet_uri: magnet_uri.clone(),
+            handle,
+            announce_req: None,
+        });
+        next_id
+    };
+
+    Ok(Json(DaemonAddResponse {
+        ok: true,
+        torrent: DaemonTorrentInfo {
+            id,
+            name: display_name,
+            infohash,
+            magnet_uri,
+            output_folder,
+            stats,
+        },
+    }))
+}
+
+async fn handle_pause(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<usize>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let handle = {
+        let guard = state.entries.read().unwrap();
+        guard.iter().find(|e| e.id == id).map(|e| e.handle.clone())
+    };
+    let Some(handle) = handle else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
+        ));
+    };
+    state
+        .engine
+        .session()
+        .pause(&handle)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id, "action": "paused" })))
+}
+
+async fn handle_resume(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<usize>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let handle = {
+        let guard = state.entries.read().unwrap();
+        guard.iter().find(|e| e.id == id).map(|e| e.handle.clone())
+    };
+    let Some(handle) = handle else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
+        ));
+    };
+    state
+        .engine
+        .session()
+        .unpause(&handle)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id, "action": "resumed" })))
+}
+
+/// HTTP client for talking to a locally running `modeltorrent daemon`.
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl DaemonClient {
+    pub fn new(base_url: &str) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent("modeltorrent/0.1")
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http,
+        })
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatus> {
+        let url = format!("{}/v1/status", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| {
+                format!(
+                    "could not reach ModelTorrent daemon at {} (start it with `modeltorrent daemon start`)",
+                    self.base_url
+                )
+            })?
+            .error_for_status()?
+            .json::<DaemonStatus>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn add_torrent(&self, req: &DaemonAddRequest) -> Result<DaemonAddResponse> {
+        let url = format!("{}/v1/torrents/add", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to add torrent on daemon {}", self.base_url))?
+            .error_for_status()?
+            .json::<DaemonAddResponse>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn pause(&self, id: usize) -> Result<serde_json::Value> {
+        let url = format!("{}/v1/torrents/{id}/pause", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn resume(&self, id: usize) -> Result<serde_json::Value> {
+        let url = format!("{}/v1/torrents/{id}/resume", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn rescan(&self) -> Result<RescanResponse> {
+        let url = format!("{}/v1/torrents/rescan", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<RescanResponse>()
+            .await?;
+        Ok(resp)
+    }
+}

@@ -58,7 +58,52 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         .stdout
         .clone();
     let mcp_tools: serde_json::Value = serde_json::from_slice(&mcp_tools_out).unwrap();
-    assert_eq!(mcp_tools.as_array().unwrap().len(), 9);
+    assert_eq!(mcp_tools.as_array().unwrap().len(), 13);
+
+    // Config set/show + path + rm flow
+    let models_lib = tmp.path().join("library");
+    let lib_model = models_lib.join("demo-lib-model");
+    std::fs::create_dir_all(&lib_model).unwrap();
+    std::fs::write(lib_model.join("demo-Q4_K_M.gguf"), b"GGUF\x03\x00\x00\x00lib").unwrap();
+
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "config",
+            "set",
+            "models-dir",
+            models_lib.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "path",
+            "demo-lib-model",
+            "--weight",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("demo-Q4_K_M.gguf"));
+
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "rm",
+            "demo-lib-model",
+            "--json",
+        ])
+        .assert()
+        .success();
+    assert!(!lib_model.exists());
 
     let mcp_cfg_out = Command::cargo_bin("modeltorrent")
         .unwrap()

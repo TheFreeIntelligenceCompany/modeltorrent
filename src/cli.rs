@@ -9,7 +9,8 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 
 use crate::catalog::{upsert_local_entry, CatalogEntry, CatalogFeed, ModelCatalog, SearchFilter};
-use crate::config::{parse_rate_bps, AppConfig};
+use crate::config::{parse_rate_bps, resolve_local_model, AppConfig};
+use crate::daemon::{run_daemon, DaemonAddRequest, DaemonClient, DaemonConfig};
 use crate::docs::{build_schema, render_guide_text};
 use crate::engine::{
     inspect_torrent_bytes, snapshot_stats, DownloadOptions, EngineConfig, ModelTorrentEngine,
@@ -106,6 +107,28 @@ pub enum Command {
     /// List locally downloaded OpenWeight models and manifest status.
     #[command(visible_alias = "ls")]
     List(ListArgs),
+
+    /// Print the local filesystem path (or primary weight file with --weight) for a model in models_dir.
+    #[command(
+        after_help = "EXAMPLES:\n  modeltorrent path my-openweight-model\n  llama-cli -m \"$(modeltorrent path my-openweight-model --weight)\""
+    )]
+    Path(PathArgs),
+
+    /// Remove a locally stored OpenWeight model from models_dir.
+    #[command(visible_alias = "remove")]
+    Rm(RmArgs),
+
+    /// View or update persistent ModelTorrent configuration (models_dir, default hub, rate limits, daemon port).
+    #[command(
+        after_help = "EXAMPLES:\n  modeltorrent config show\n  modeltorrent config set models-dir ~/ModelTorrent\n  modeltorrent config set hub https://hub.example.org"
+    )]
+    Config(ConfigArgs),
+
+    /// Run or control the persistent background ModelTorrent daemon (auto-seeds models_dir + local control API).
+    #[command(
+        after_help = "EXAMPLES:\n  modeltorrent daemon start --hub http://127.0.0.1:8787\n  modeltorrent daemon status --json\n  modeltorrent daemon add qwen-0.5b --hub http://127.0.0.1:8787"
+    )]
+    Daemon(DaemonArgs),
 
     /// Manage community OpenWeight catalog sources (JSON URLs or local files).
     Catalog(CatalogArgs),
@@ -359,9 +382,120 @@ pub struct VerifyArgs {
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    /// Directory to inspect (defaults to configured download_dir).
+    /// Directory to inspect (defaults to configured models_dir).
     #[arg(short, long)]
     pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct PathArgs {
+    /// Model directory or file name inside models_dir.
+    pub name: String,
+    /// Print the path to the primary weight file (.gguf / .safetensors / .onnx) instead of the folder.
+    #[arg(long)]
+    pub weight: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RmArgs {
+    /// Model directory or file name inside models_dir to delete.
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: ConfigAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Print current configuration.
+    Show,
+    /// Set a configuration key (models-dir, hub, max-down, max-up, ratio, daemon-port).
+    Set {
+        /// Key name: models-dir | hub | max-down | max-up | ratio | daemon-port
+        key: String,
+        /// Value to store.
+        value: String,
+    },
+    /// Clear an optional configuration key (hub, max-down, max-up, ratio).
+    Unset {
+        /// Key name: hub | max-down | max-up | ratio
+        key: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Override daemon control API URL (defaults to http://127.0.0.1:<daemon_port>).
+    #[arg(long, global = true, env = "MODELTORRENT_DAEMON_URL")]
+    pub addr: Option<String>,
+
+    #[command(subcommand)]
+    pub action: DaemonAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Start the persistent ModelTorrent daemon (auto-seeds models_dir + exposes local control API).
+    Start {
+        /// Loopback address for the local control API (default: 127.0.0.1:<daemon_port>).
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// BitTorrent TCP/uTP listen port (default: 6881; 0 = ephemeral).
+        #[arg(long, default_value_t = 6881)]
+        bt_port: u16,
+        /// Discovery Hub URL for auto-announcing live seeds.
+        #[arg(long, env = "MODELTORRENT_HUB")]
+        hub: Option<String>,
+        /// Reachable peer address (host:port) advertised to the Discovery Hub.
+        #[arg(long)]
+        advertise_peer: Option<String>,
+        /// Unique seeder ID for Discovery Hub heartbeats.
+        #[arg(long)]
+        seeder_id: Option<String>,
+        /// Skip auto-seeding existing models in models_dir on startup.
+        #[arg(long)]
+        no_auto_seed: bool,
+        /// Disable DHT.
+        #[arg(long)]
+        no_dht: bool,
+        /// Disable trackers.
+        #[arg(long)]
+        no_trackers: bool,
+        /// Disable UPnP port forwarding.
+        #[arg(long)]
+        no_upnp: bool,
+        /// Write atomic JSON readiness file once daemon is listening.
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+    },
+    /// Query status, speeds, peers, and progress of all daemon-managed OpenWeight swarms.
+    Status,
+    /// Queue an OpenWeight model download on the running daemon (magnet, .torrent, or Hub ID).
+    Add {
+        /// Magnet URI, .torrent file/URL, or Discovery Hub model ID.
+        source: String,
+        /// Optional Discovery Hub URL override.
+        #[arg(long, env = "MODELTORRENT_HUB")]
+        hub: Option<String>,
+        /// Only download files matching this regex.
+        #[arg(long)]
+        only: Option<String>,
+        /// Direct initial peer addresses (ip:port).
+        #[arg(long = "peer")]
+        peers: Vec<SocketAddr>,
+        /// Allow overwriting existing files.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Pause an active torrent by numeric daemon ID.
+    Pause { id: usize },
+    /// Resume a paused torrent by numeric daemon ID.
+    Resume { id: usize },
+    /// Rescan models_dir and auto-seed any newly added OpenWeight models.
+    Rescan,
 }
 
 #[derive(Debug, Args)]
@@ -474,6 +608,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Seed(args) => cmd_seed(&cfg, args, cli.json, interactive).await,
         Command::Verify(args) => cmd_verify(args, cli.json).await,
         Command::List(args) => cmd_list(&cfg, args, cli.json),
+        Command::Path(args) => cmd_path(&cfg, args, cli.json),
+        Command::Rm(args) => cmd_rm(&cfg, args, cli.json),
+        Command::Config(args) => cmd_config(&mut cfg, cli.config.as_deref(), args, cli.json),
+        Command::Daemon(args) => cmd_daemon(&cfg, args, cli.json).await,
         Command::Catalog(args) => {
             cmd_catalog(&mut cfg, cli.config.as_deref(), args, cli.json).await
         }
@@ -522,7 +660,8 @@ async fn cmd_search(cfg: &AppConfig, args: SearchArgs, as_json: bool) -> Result<
         max_size_gb: args.max_size_gb,
     };
 
-    if let Some(hub_url) = &args.hub {
+    let hub_opt = args.hub.as_deref().or(cfg.default_hub.as_deref());
+    if let Some(hub_url) = hub_opt {
         let client = HubClient::new(hub_url)?;
         let live = client.search(&filter).await?;
         if as_json {
@@ -638,7 +777,8 @@ async fn cmd_get(
     let mut resolved_torrent_bytes: Option<Vec<u8>> = None;
     let mut initial_peers = args.peers.clone();
 
-    let (resolved_entry, resolved_source) = if let Some(hub_url) = &args.hub {
+    let effective_hub = args.hub.as_deref().or(cfg.default_hub.as_deref());
+    let (resolved_entry, resolved_source) = if let Some(hub_url) = effective_hub {
         let client = HubClient::new(hub_url)?;
         if let Some(discovered) = client.get_model(&args.source).await? {
             if !as_json && !args.ndjson {
@@ -705,7 +845,7 @@ async fn cmd_get(
         (entry, src)
     };
 
-    let output_dir = args.output.unwrap_or_else(|| cfg.download_dir.clone());
+    let output_dir = args.output.unwrap_or_else(|| cfg.models_dir.clone());
 
     if args.dry_run {
         let local_path = Path::new(&resolved_source);
@@ -745,12 +885,14 @@ async fn cmd_get(
     let down_limit = args
         .max_down
         .as_deref()
+        .or(cfg.default_max_down.as_deref())
         .map(parse_rate_bps)
         .transpose()
         .map_err(|e| AppError::usage(e.to_string()))?;
     let up_limit = args
         .max_up
         .as_deref()
+        .or(cfg.default_max_up.as_deref())
         .map(parse_rate_bps)
         .transpose()
         .map_err(|e| AppError::usage(e.to_string()))?;
@@ -1117,7 +1259,8 @@ async fn cmd_publish(
     // Announce to Discovery Hub if `--hub` was provided (with background heartbeat while seeding).
     let mut hub_announce_resp = None;
     let mut heartbeat_task = None;
-    if let Some(hub_url) = &args.hub {
+    let hub_opt = args.hub.as_deref().or(cfg.default_hub.as_deref());
+    if let Some(hub_url) = hub_opt {
         let client = HubClient::new(hub_url)?;
         let peer_addr = args.advertise_peer.clone().or_else(|| {
             listen_port.map(|p| format!("127.0.0.1:{p}"))
@@ -1263,7 +1406,7 @@ async fn cmd_seed(
         args.data_dir
             .clone()
             .or_else(|| target.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| cfg.download_dir.clone())
+            .unwrap_or_else(|| cfg.models_dir.clone())
     } else {
         target
             .parent()
@@ -1321,7 +1464,8 @@ async fn cmd_seed(
 
     let mut hub_announce_resp = None;
     let mut heartbeat_task = None;
-    if let Some(hub_url) = &args.hub {
+    let hub_opt = args.hub.as_deref().or(cfg.default_hub.as_deref());
+    if let Some(hub_url) = hub_opt {
         let client = HubClient::new(hub_url)?;
         let manifest_opt = if is_torrent_file {
             args.data_dir
@@ -1501,8 +1645,9 @@ async fn cmd_verify(args: VerifyArgs, as_json: bool) -> Result<()> {
 }
 
 fn cmd_list(cfg: &AppConfig, args: ListArgs, as_json: bool) -> Result<()> {
-    let dir = args.dir.unwrap_or_else(|| cfg.download_dir.clone());
+    let dir = args.dir.unwrap_or_else(|| cfg.models_dir.clone());
     let mut items = Vec::new();
+    let mut total_library_bytes = 0u64;
     if dir.exists() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
@@ -1511,11 +1656,34 @@ fn cmd_list(cfg: &AppConfig, args: ListArgs, as_json: bool) -> Result<()> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let has_manifest =
                 path.is_dir() && path.join(crate::manifest::MANIFEST_FILENAME).exists();
+            let manifest_opt = if has_manifest {
+                crate::manifest::load_manifest(&path).ok().map(|(_, m)| m)
+            } else {
+                None
+            };
+            let size_bytes = if let Some(m) = &manifest_opt {
+                m.total_bytes
+            } else if meta.is_file() {
+                meta.len()
+            } else {
+                walkdir::WalkDir::new(&path)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.file_type().is_file())
+                    .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                    .sum()
+            };
+            total_library_bytes = total_library_bytes.saturating_add(size_bytes);
             items.push(serde_json::json!({
                 "name": name,
                 "path": path,
                 "is_dir": meta.is_dir(),
+                "size_bytes": size_bytes,
                 "has_manifest": has_manifest,
+                "format": manifest_opt.as_ref().map(|m| m.format.to_string()),
+                "quantization": manifest_opt.as_ref().and_then(|m| m.quantization.clone()),
+                "license": manifest_opt.as_ref().map(|m| m.license.clone()),
             }));
         }
     }
@@ -1524,27 +1692,358 @@ fn cmd_list(cfg: &AppConfig, args: ListArgs, as_json: bool) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "download_dir": dir,
+                "models_dir": dir,
+                "total_bytes": total_library_bytes,
                 "models": items,
             }))?
         );
     } else {
-        println!("Local OpenWeight models directory: {}", dir.display());
+        println!(
+            "OpenWeight Models Library: {} (total: {})",
+            dir.display(),
+            format_bytes(total_library_bytes)
+        );
         if items.is_empty() {
             println!("  (empty — run `modeltorrent search` and `modeltorrent get <id>` to download)");
         } else {
             for item in items {
                 let name = item["name"].as_str().unwrap_or("");
+                let sz = format_bytes(item["size_bytes"].as_u64().unwrap_or(0));
                 let verified_tag = if item["has_manifest"].as_bool().unwrap_or(false) {
                     " [manifest]"
                 } else {
                     ""
                 };
-                println!("  - {name}{verified_tag}");
+                println!("  - {name} ({sz}){verified_tag}");
             }
         }
     }
     Ok(())
+}
+
+fn cmd_path(cfg: &AppConfig, args: PathArgs, as_json: bool) -> Result<()> {
+    let (model_root, primary_weight) = resolve_local_model(&cfg.models_dir, &args.name)
+        .map_err(|e| AppError::not_found(e.to_string()))?;
+
+    let chosen = if args.weight {
+        primary_weight.clone().ok_or_else(|| {
+            AppError::not_found(format!(
+                "no .gguf/.safetensors/.onnx weight file found inside {}",
+                model_root.display()
+            ))
+        })?
+    } else {
+        model_root.clone()
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": args.name,
+                "path": chosen,
+                "model_dir": model_root,
+                "primary_weight": primary_weight,
+            }))?
+        );
+    } else {
+        println!("{}", chosen.display());
+    }
+    Ok(())
+}
+
+fn cmd_rm(cfg: &AppConfig, args: RmArgs, as_json: bool) -> Result<()> {
+    let (model_root, _) = resolve_local_model(&cfg.models_dir, &args.name)
+        .map_err(|e| AppError::not_found(e.to_string()))?;
+
+    let meta = std::fs::symlink_metadata(&model_root)?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        std::fs::remove_file(&model_root)?;
+    } else {
+        std::fs::remove_dir_all(&model_root)?;
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "removed": args.name,
+                "path": model_root,
+            }))?
+        );
+    } else {
+        println!("Removed OpenWeight model '{}' ({})", args.name, model_root.display());
+    }
+    Ok(())
+}
+
+fn cmd_config(
+    cfg: &mut AppConfig,
+    cfg_path: Option<&Path>,
+    args: ConfigArgs,
+    as_json: bool,
+) -> Result<()> {
+    let save = |c: &AppConfig| -> Result<()> {
+        match cfg_path {
+            Some(p) => c.save_to(p),
+            None => c.save(),
+        }
+    };
+
+    match args.action {
+        ConfigAction::Show => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(cfg)?);
+            } else {
+                println!("ModelTorrent Configuration:");
+                println!("  models-dir   : {}", cfg.models_dir.display());
+                println!("  state-dir    : {}", cfg.state_dir.display());
+                println!(
+                    "  hub          : {}",
+                    cfg.default_hub.as_deref().unwrap_or("(none)")
+                );
+                println!(
+                    "  max-down     : {}",
+                    cfg.default_max_down.as_deref().unwrap_or("(unlimited)")
+                );
+                println!(
+                    "  max-up       : {}",
+                    cfg.default_max_up.as_deref().unwrap_or("(unlimited)")
+                );
+                println!(
+                    "  ratio        : {}",
+                    cfg.default_ratio
+                        .map(|r| format!("{r:.2}"))
+                        .unwrap_or_else(|| "(none)".into())
+                );
+                println!("  daemon-port  : {}", cfg.daemon_port);
+            }
+        }
+        ConfigAction::Set { key, value } => {
+            match key.as_str() {
+                "models-dir" | "models_dir" | "download-dir" => {
+                    cfg.models_dir = PathBuf::from(&value);
+                }
+                "hub" | "default-hub" => {
+                    cfg.default_hub = Some(value.clone());
+                }
+                "max-down" => {
+                    parse_rate_bps(&value).map_err(|e| AppError::usage(e.to_string()))?;
+                    cfg.default_max_down = Some(value.clone());
+                }
+                "max-up" => {
+                    parse_rate_bps(&value).map_err(|e| AppError::usage(e.to_string()))?;
+                    cfg.default_max_up = Some(value.clone());
+                }
+                "ratio" => {
+                    let r: f64 = value
+                        .parse()
+                        .map_err(|_| AppError::usage(format!("invalid ratio '{value}'")))?;
+                    if !r.is_finite() || r <= 0.0 {
+                        return Err(AppError::usage("ratio must be a positive number").into());
+                    }
+                    cfg.default_ratio = Some(r);
+                }
+                "daemon-port" => {
+                    let p: u16 = value
+                        .parse()
+                        .map_err(|_| AppError::usage(format!("invalid port '{value}'")))?;
+                    cfg.daemon_port = p;
+                }
+                _ => {
+                    return Err(AppError::usage(format!(
+                        "unknown config key '{key}' (valid: models-dir, hub, max-down, max-up, ratio, daemon-port)"
+                    ))
+                    .into());
+                }
+            }
+            save(cfg)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "updated": key,
+                        "value": value,
+                        "config": cfg,
+                    }))?
+                );
+            } else {
+                println!("Set {key} = {value}");
+            }
+        }
+        ConfigAction::Unset { key } => {
+            match key.as_str() {
+                "hub" | "default-hub" => cfg.default_hub = None,
+                "max-down" => cfg.default_max_down = None,
+                "max-up" => cfg.default_max_up = None,
+                "ratio" => cfg.default_ratio = None,
+                _ => {
+                    return Err(AppError::usage(format!(
+                        "cannot unset '{key}' (valid: hub, max-down, max-up, ratio)"
+                    ))
+                    .into());
+                }
+            }
+            save(cfg)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "unset": key,
+                        "config": cfg,
+                    }))?
+                );
+            } else {
+                println!("Unset {key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_daemon(cfg: &AppConfig, args: DaemonArgs, as_json: bool) -> Result<()> {
+    let daemon_url = args.addr.unwrap_or_else(|| cfg.daemon_url());
+    match args.action {
+        DaemonAction::Start {
+            listen,
+            bt_port,
+            hub,
+            advertise_peer,
+            seeder_id,
+            no_auto_seed,
+            no_dht,
+            no_trackers,
+            no_upnp,
+            ready_file,
+        } => {
+            let control_addr = listen.unwrap_or_else(|| {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cfg.daemon_port)
+            });
+            let down_limit = cfg
+                .default_max_down
+                .as_deref()
+                .map(parse_rate_bps)
+                .transpose()?;
+            let up_limit = cfg
+                .default_max_up
+                .as_deref()
+                .map(parse_rate_bps)
+                .transpose()?;
+
+            let dcfg = DaemonConfig {
+                models_dir: cfg.models_dir.clone(),
+                persistence_dir: Some(cfg.session_persistence_dir()),
+                control_addr,
+                bt_listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bt_port),
+                disable_dht: no_dht,
+                disable_trackers: no_trackers,
+                enable_upnp: !no_upnp,
+                auto_seed: !no_auto_seed,
+                hub_url: hub.or_else(|| cfg.default_hub.clone()),
+                advertise_peer,
+                seeder_id,
+                download_limit_bps: down_limit,
+                upload_limit_bps: up_limit,
+            };
+            run_daemon(dcfg, ready_file.as_deref(), as_json).await
+        }
+        DaemonAction::Status => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let st = client.status().await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "ModelTorrent Daemon (uptime {}s, models_dir: {})",
+                    st.uptime_secs,
+                    st.models_dir.display()
+                );
+                if st.torrents.is_empty() {
+                    println!("  (no active torrents)");
+                } else {
+                    for t in st.torrents {
+                        println!(
+                            "  [{}] {} — {} ({}/{}, ↓ {}, ↑ {}, peers {}/{})",
+                            t.id,
+                            t.name,
+                            t.stats.state,
+                            format_bytes(t.stats.progress_bytes),
+                            format_bytes(t.stats.total_bytes),
+                            format_speed(t.stats.download_bps),
+                            format_speed(t.stats.upload_bps),
+                            t.stats.live_peers,
+                            t.stats.seen_peers
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        DaemonAction::Add {
+            source,
+            hub,
+            only,
+            peers,
+            overwrite,
+        } => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let resp = client
+                .add_torrent(&DaemonAddRequest {
+                    source,
+                    hub_url: hub.or_else(|| cfg.default_hub.clone()),
+                    only_files_regex: only,
+                    peers,
+                    overwrite,
+                })
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "Queued [{}] {} (infohash: {}, dir: {})",
+                    resp.torrent.id,
+                    resp.torrent.name,
+                    resp.torrent.infohash,
+                    resp.torrent.output_folder.display()
+                );
+            }
+            Ok(())
+        }
+        DaemonAction::Pause { id } => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let resp = client.pause(id).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("Paused torrent [{id}]");
+            }
+            Ok(())
+        }
+        DaemonAction::Resume { id } => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let resp = client.resume(id).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("Resumed torrent [{id}]");
+            }
+            Ok(())
+        }
+        DaemonAction::Rescan => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let resp = client.rescan().await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "Rescanned models_dir: {} newly auto-seeded, {} total active",
+                    resp.newly_seeded.len(),
+                    resp.total_torrents
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn cmd_catalog(
@@ -1662,8 +2161,11 @@ async fn cmd_doctor(cfg: &AppConfig, cfg_path: Option<&Path>, as_json: bool) -> 
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "config_path": config_file,
-        "download_dir": cfg.download_dir,
+        "models_dir": cfg.models_dir,
+        "download_dir": cfg.models_dir,
         "state_dir": cfg.state_dir,
+        "default_hub": cfg.default_hub,
+        "daemon_port": cfg.daemon_port,
         "indexed_openweight_models": catalog.all().len(),
         "default_trackers": cfg.trackers.len(),
         "tcp_bind_ok": tcp_bind_ok,
@@ -1691,7 +2193,7 @@ async fn cmd_doctor(cfg: &AppConfig, cfg_path: Option<&Path>, as_json: bool) -> 
             std::env::consts::ARCH
         );
         println!("  Config Path        : {}", config_file.display());
-        println!("  Download Dir       : {}", cfg.download_dir.display());
+        println!("  Models Dir         : {}", cfg.models_dir.display());
         println!("  State Dir          : {}", cfg.state_dir.display());
         println!("  OpenWeight Models  : {} indexed", catalog.all().len());
         println!("  Default Trackers   : {}", cfg.trackers.len());

@@ -859,8 +859,10 @@ async fn handle_verify(
 pub struct DaemonClient {
     base_url: String,
     http: reqwest::Client,
-    /// Explicit token; `None` loads it per request (env or token file), loopback URLs only.
+    /// Explicit token; `None` loads it per request (env or token file), loopback IP URLs only.
     token: Option<String>,
+    /// For a caller-supplied (MCP) URL: the configured daemon URL it must match to get the token.
+    trusted_url: Option<String>,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -871,25 +873,35 @@ impl std::fmt::Debug for DaemonClient {
 
 impl DaemonClient {
     /// Client that sends the local daemon token (`MODELTORRENT_DAEMON_TOKEN` or the token file).
+    /// Use for the configured URL or one the user typed (`--addr`, `--daemon`).
     pub fn new(base_url: &str) -> Result<Self> {
-        Self::build(base_url, None)
+        Self::build(base_url, None, None)
     }
 
     /// Client that sends an explicit token (e.g. a remote node's token over an SSH tunnel).
     pub fn with_token(base_url: &str, token: String) -> Result<Self> {
-        Self::build(base_url, Some(token))
+        Self::build(base_url, Some(token), None)
     }
 
-    fn build(base_url: &str, token: Option<String>) -> Result<Self> {
+    /// Client for a URL an MCP caller supplied: the local token is sent only if the URL has the
+    /// same host and port as `configured_url`; otherwise requests fail before connecting.
+    pub fn for_untrusted_url(base_url: &str, configured_url: &str) -> Result<Self> {
+        Self::build(base_url, None, Some(crate::daemon_auth::pin_localhost(configured_url)))
+    }
+
+    fn build(base_url: &str, token: Option<String>, trusted_url: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("modeltorrent/0.1")
+            // Never route the bearer token through HTTP_PROXY / ALL_PROXY.
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: crate::daemon_auth::pin_localhost(base_url),
             http,
             token,
+            trusted_url,
         })
     }
 
@@ -897,12 +909,10 @@ impl DaemonClient {
         let token = match &self.token {
             Some(t) => t.clone(),
             None => {
-                if !crate::daemon_auth::is_loopback_url(&self.base_url) {
-                    anyhow::bail!(
-                        "refusing to send the local daemon token to non-loopback URL {}; reach remote daemons through an SSH tunnel to 127.0.0.1",
-                        self.base_url
-                    );
-                }
+                crate::daemon_auth::check_local_token_target(
+                    &self.base_url,
+                    self.trusted_url.as_deref(),
+                )?;
                 crate::daemon_auth::client_token()?
             }
         };

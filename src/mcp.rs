@@ -688,7 +688,7 @@ impl ModelTorrentMcp {
         Parameters(params): Parameters<DaemonUrlParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
-        let client = DaemonClient::new(&url)
+        let client = DaemonClient::for_untrusted_url(&url, &self.cfg.daemon_url())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let st = client
             .status()
@@ -706,7 +706,7 @@ impl ModelTorrentMcp {
         Parameters(params): Parameters<DaemonDownloadParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
-        let client = DaemonClient::new(&url)
+        let client = DaemonClient::for_untrusted_url(&url, &self.cfg.daemon_url())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let mut parsed_peers = Vec::new();
         for p in &params.peers {
@@ -737,7 +737,7 @@ impl ModelTorrentMcp {
         Parameters(params): Parameters<DaemonControlParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let url = params.daemon_url.unwrap_or_else(|| self.cfg.daemon_url());
-        let client = DaemonClient::new(&url)
+        let client = DaemonClient::for_untrusted_url(&url, &self.cfg.daemon_url())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         match params.action.as_str() {
             "pause" => {

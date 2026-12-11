@@ -2,13 +2,14 @@
 //!
 //! Every request must (1) name a loopback host, (2) not come from a browser (no `Origin`,
 //! `Sec-Fetch-Site` absent or `none`), and (3) carry `Authorization: Bearer <token>`.
-//! The token lives next to `config.json` in `daemon.token` (mode 0600), or comes from
+//! The token lives in `daemon.token` (mode 0600, no ACL) next to the active config file
+//! (`--config` / `MODELTORRENT_CONFIG`, else the default `config.json`), or comes from
 //! `MODELTORRENT_DAEMON_TOKEN`.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use axum::extract::{Request, State};
@@ -22,10 +23,27 @@ use sha2::{Digest, Sha256};
 pub const TOKEN_ENV: &str = "MODELTORRENT_DAEMON_TOKEN";
 const TOKEN_FILE: &str = "daemon.token";
 const MIN_TOKEN_LEN: usize = 32;
+const MAX_TOKEN_LEN: usize = 256;
 
-/// `<config dir>/modeltorrent/daemon.token`, next to the default `config.json`.
+static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Record the active config file (`--config`, which clap also fills from `MODELTORRENT_CONFIG`)
+/// so the daemon and its clients put and look for the token next to it. Call once at startup.
+pub fn set_config_path(path: Option<PathBuf>) {
+    if let Some(p) = path {
+        let _ = CONFIG_PATH.set(p);
+    }
+}
+
+/// `daemon.token` next to the active config file: the `--config` path, else
+/// `MODELTORRENT_CONFIG`, else the default `<config dir>/modeltorrent/config.json`.
 pub fn token_path() -> PathBuf {
-    crate::config::AppConfig::config_file_path().with_file_name(TOKEN_FILE)
+    CONFIG_PATH
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("MODELTORRENT_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(crate::config::AppConfig::config_file_path)
+        .with_file_name(TOKEN_FILE)
 }
 
 fn env_token() -> Result<Option<String>> {
@@ -36,9 +54,11 @@ fn env_token() -> Result<Option<String>> {
 }
 
 fn validate(token: &str, source: &str) -> Result<String> {
-    if token.len() < MIN_TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
         anyhow::bail!(
-            "daemon token from {source} is invalid: need at least {MIN_TOKEN_LEN} printable non-space characters"
+            "daemon token from {source} is invalid: need {MIN_TOKEN_LEN} to {MAX_TOKEN_LEN} printable non-space characters"
         );
     }
     Ok(token.to_string())
@@ -66,12 +86,11 @@ pub fn client_token() -> Result<String> {
     })
 }
 
-/// Read and check an existing token file: regular file, not a symlink, owned by us, mode 0600-ish.
+/// Read and check an existing token file: regular file, not a symlink, owned by us, mode 0600-ish,
+/// and (macOS) no ACL entries.
 pub fn read_token_file(path: &Path) -> Result<String> {
-    if let Ok(md) = std::fs::symlink_metadata(path) {
-        if md.file_type().is_symlink() {
-            anyhow::bail!("refusing daemon token file {}: it is a symlink", path.display());
-        }
+    if std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
+        anyhow::bail!("refusing daemon token file {}: it is a symlink", path.display());
     }
     let file = open_nofollow(path)
         .with_context(|| format!("failed to open daemon token file {}", path.display()))?;
@@ -103,10 +122,31 @@ pub fn read_token_file(path: &Path) -> Result<String> {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let has_acl = acl::has_entries(file.as_raw_fd())
+            .with_context(|| format!("failed to read the ACL of daemon token file {}", path.display()))?;
+        if has_acl {
+            anyhow::bail!(
+                "refusing daemon token file {}: it has ACL entries, which can grant other users access despite mode 0600; run `chmod -N {}`",
+                path.display(),
+                path.display()
+            );
+        }
+    }
+    // Allow a trailing newline (CRLF); anything longer is refused rather than truncated.
+    let limit = MAX_TOKEN_LEN + 2;
     let mut raw = String::new();
-    file.take(4096)
+    file.take(limit as u64 + 1)
         .read_to_string(&mut raw)
         .with_context(|| format!("failed to read daemon token file {}", path.display()))?;
+    if raw.len() > limit {
+        anyhow::bail!(
+            "refusing daemon token file {}: too long (more than {limit} bytes)",
+            path.display()
+        );
+    }
     validate(raw.trim(), &path.display().to_string())
 }
 
@@ -122,8 +162,6 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
 
     let token = hex::encode(random_bytes()?);
     let base = path.file_name().and_then(|n| n.to_str()).unwrap_or(TOKEN_FILE);
-    let tmp = parent.join(format!(".{base}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -131,8 +169,24 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    // Random temp name, created exclusively; never unlink a name we did not create.
+    let mut attempts = 0;
+    let (tmp, mut f) = loop {
+        let tmp = parent.join(format!(".{base}.{}.tmp", hex::encode(&random_bytes()?[..8])));
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => attempts += 1,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to create a temp file for the daemon token in {}", parent.display())
+                });
+            }
+        }
+    };
     let write = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
+        // Drop any ACL inherited from the directory before the token is written.
+        #[cfg(target_os = "macos")]
+        acl::clear(std::os::fd::AsRawFd::as_raw_fd(&f))?;
         f.write_all(token.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()
@@ -157,9 +211,61 @@ fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK: opening a FIFO planted at the path returns at once instead of hanging.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     opts.open(path)
+}
+
+/// macOS extended ACLs (`chmod +a`), which grant access independently of the mode bits.
+#[cfg(target_os = "macos")]
+mod acl {
+    use std::io;
+    use std::os::raw::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_get_fd(fd: c_int) -> *mut c_void;
+        fn acl_set_fd(fd: c_int, acl: *mut c_void) -> c_int;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    /// True if the open file has at least one ACL entry.
+    pub fn has_entries(fd: c_int) -> io::Result<bool> {
+        // SAFETY: fd is an open descriptor; a non-null result is freed below.
+        let acl = unsafe { acl_get_fd(fd) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                // No ACL, or a filesystem without ACL support.
+                Some(libc::ENOENT) | Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP) => Ok(false),
+                _ => Err(err),
+            };
+        }
+        let mut entry = std::ptr::null_mut();
+        // SAFETY: acl is a valid ACL from acl_get_fd; entry is a valid out-pointer.
+        let found = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+        // SAFETY: acl came from acl_get_fd and is freed once.
+        unsafe { acl_free(acl) };
+        Ok(found)
+    }
+
+    /// Replace the open file's ACL with an empty one (drops inherited entries).
+    pub fn clear(fd: c_int) -> io::Result<()> {
+        // SAFETY: acl_init has no preconditions; a non-null result is freed below.
+        let acl = unsafe { acl_init(0) };
+        if acl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is open and acl is a valid empty ACL.
+        let rc = unsafe { acl_set_fd(fd, acl) };
+        let err = io::Error::last_os_error();
+        // SAFETY: acl came from acl_init and is freed once.
+        unsafe { acl_free(acl) };
+        if rc == 0 { Ok(()) } else { Err(err) }
+    }
 }
 
 fn random_bytes() -> Result<[u8; 32]> {
@@ -194,11 +300,56 @@ pub fn is_loopback_host(host: &str) -> bool {
         }
 }
 
-/// True if `url` is an http(s) URL whose host is loopback (where the local token may be sent).
+/// True if `url` is an http(s) URL whose host is a loopback IP literal (127.0.0.0/8 or `[::1]`).
+/// Names, including `localhost`, do not count: the client pins `localhost` to 127.0.0.1 instead.
 pub fn is_loopback_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| {
-        matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(is_loopback_host)
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some_and(|h| {
+                h.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+                    || h.strip_prefix('[')
+                        .and_then(|h| h.strip_suffix(']'))
+                        .is_some_and(|h| h.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()))
+            })
     })
+}
+
+/// Rewrite a `localhost` host to 127.0.0.1 so the client never depends on name resolution.
+pub fn pin_localhost(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    match reqwest::Url::parse(url) {
+        Ok(mut u) if u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("localhost")) => {
+            if u.set_host(Some("127.0.0.1")).is_ok() {
+                return u.as_str().trim_end_matches('/').to_string();
+            }
+            url.to_string()
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// Check that the auto-loaded local token (env or token file) may be sent to `url`: it must be a
+/// loopback IP literal, and when `trusted` is set (a URL an MCP caller supplied), the same host
+/// and port as that configured daemon URL, so another local user's listener never receives it.
+pub fn check_local_token_target(url: &str, trusted: Option<&str>) -> Result<()> {
+    if !is_loopback_url(url) {
+        anyhow::bail!(
+            "refusing to send the local daemon token to non-loopback URL {url}; reach remote daemons through an SSH tunnel to 127.0.0.1"
+        );
+    }
+    if let Some(trusted) = trusted {
+        let origin = |s: &str| {
+            reqwest::Url::parse(s)
+                .ok()
+                .map(|u| (u.host_str().map(str::to_owned), u.port_or_known_default()))
+        };
+        if origin(url) != origin(trusted) {
+            anyhow::bail!(
+                "refusing to send the local daemon token to {url}: a caller-supplied daemon URL must match the configured daemon at {trusted}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn reject(status: StatusCode, msg: &str) -> Response {
@@ -219,10 +370,12 @@ pub async fn require_auth(State(token): State<Arc<String>>, req: Request, next: 
 
     // Host: every Host header and any URI authority (HTTP/2 :authority) must be loopback,
     // and at least one must be present. This defeats DNS rebinding.
+    // HTTP/1.x must carry exactly one Host header; only HTTP/2 may rely on :authority alone.
     let hosts: Vec<_> = headers.get_all(header::HOST).iter().collect();
     let authority = req.uri().authority().map(|a| a.as_str());
+    let http1 = req.version() < axum::http::Version::HTTP_2;
     let host_ok = hosts.len() <= 1
-        && (!hosts.is_empty() || authority.is_some())
+        && (hosts.len() == 1 || (!http1 && authority.is_some()))
         && hosts
             .iter()
             .all(|h| h.to_str().is_ok_and(is_loopback_host))
@@ -275,8 +428,14 @@ mod tests {
         }
         assert!(is_loopback_url("http://127.0.0.1:7878"));
         assert!(is_loopback_url("http://[::1]:7878/"));
-        assert!(is_loopback_url("http://localhost:7878"));
+        assert!(!is_loopback_url("http://localhost:7878"));
         assert!(!is_loopback_url("http://203.0.113.1:7878"));
+        assert_eq!(pin_localhost("http://LOCALHOST:7878/"), "http://127.0.0.1:7878");
+        assert_eq!(pin_localhost("http://[::1]:7878"), "http://[::1]:7878");
+        assert!(check_local_token_target("http://127.0.0.1:7878", Some("http://127.0.0.1:7878")).is_ok());
+        assert!(check_local_token_target("http://127.0.0.1:9999", Some("http://127.0.0.1:7878")).is_err());
+        assert!(check_local_token_target("http://[::1]:7878", Some("http://127.0.0.1:7878")).is_err());
+        assert!(check_local_token_target("http://127.0.0.1:9999", None).is_ok());
         assert!(!is_loopback_url("http://localhost.evil.com"));
         assert!(tokens_match("abc", "abc"));
         assert!(!tokens_match("abd", "abc"));

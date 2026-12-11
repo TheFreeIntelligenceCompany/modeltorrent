@@ -576,7 +576,7 @@ fn token_file_acls_are_stripped_and_refused_on_macos() {
     let ls = |p: &Path| {
         String::from_utf8(Command::new("ls").arg("-le").arg(p).output().unwrap().stdout).unwrap()
     };
-    assert!(ls(&probe).contains("everyone allow read"), "{}", ls(&probe));
+    assert!(ls(&probe).contains("allow read"), "{}", ls(&probe));
 
     let path = dir.join("daemon.token");
     let t1 = load_or_create_token(&path).unwrap();

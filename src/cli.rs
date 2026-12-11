@@ -616,6 +616,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         );
     }
 
+    crate::daemon_auth::set_config_path(cli.config.clone());
     let mut cfg = match &cli.config {
         Some(p) => {
             if p.exists() {

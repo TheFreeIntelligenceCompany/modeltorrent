@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::{generate, Shell};
 
 use crate::catalog::{upsert_local_entry, CatalogEntry, CatalogFeed, ModelCatalog, SearchFilter};
 use crate::config::{parse_rate_bps, AppConfig};
@@ -17,6 +18,7 @@ use crate::manifest::{
     build_manifest, plan_publish, verify_directory, write_manifest, ManifestBuildOptions,
     ModelFormat,
 };
+use crate::mcp::{mcp_client_config_snippet, mcp_tool_catalog, serve_stdio};
 use crate::ui::{
     create_download_bar, format_bytes, format_speed, render_catalog_table,
     render_torrent_inspection, render_verification_report, update_download_bar,
@@ -29,7 +31,7 @@ use crate::ui::{
     version,
     about = "Fast peer-to-peer BitTorrent CLI for discovering, downloading, verifying, and seeding OpenWeight AI/ML models",
     long_about = "ModelTorrent is a high-performance, pure-Rust BitTorrent CLI (powered by librqbit) built specifically for distributing legitimate OpenWeight AI/ML models (GGUF, SafeTensors, ONNX).\n\nDesigned for both humans (rich tables, progress bars, clear hints) and AI agents (--json, --ndjson, --dry-run, --ready-file, deterministic exit codes, `guide`, and `schema`).",
-    after_help = "QUICKSTART:\n  modeltorrent search qwen --format gguf\n  modeltorrent publish ./my-openweight-model --license Apache-2.0 --seed\n  modeltorrent get ./my-openweight-model.torrent --verify\n  modeltorrent guide          # Full human & agent cookbook\n  modeltorrent schema         # Machine-readable JSON command contract"
+    after_help = "QUICKSTART:\n  modeltorrent search qwen --format gguf\n  modeltorrent publish ./my-openweight-model --license Apache-2.0 --seed\n  modeltorrent get ./my-openweight-model.torrent --verify\n  modeltorrent mcp serve      # Start stdio MCP server for AI agents\n  modeltorrent guide          # Full human & agent cookbook\n  modeltorrent schema         # Machine-readable JSON command & MCP contract"
 )]
 pub struct Cli {
     /// Emit a single machine-readable JSON document on stdout (errors also emit structured JSON).
@@ -106,14 +108,23 @@ pub enum Command {
     /// Manage community OpenWeight catalog sources (JSON URLs or local files).
     Catalog(CatalogArgs),
 
+    /// Run or inspect the built-in Model Context Protocol (MCP) server for AI agents.
+    #[command(
+        after_help = "EXAMPLES:\n  modeltorrent mcp serve\n  modeltorrent mcp tools --json\n  modeltorrent mcp config"
+    )]
+    Mcp(McpArgs),
+
     /// Run self-diagnostics on config, directories, catalog, and local BitTorrent socket binding.
     Doctor,
 
     /// Print a concise human + AI-agent quickstart cookbook (supports --json).
     Guide,
 
-    /// Print the machine-readable JSON contract of all commands and exit codes.
-    Schema,
+    /// Print the machine-readable JSON contract of all commands, flags, exit codes, and MCP tools.
+    Schema(SchemaArgs),
+
+    /// Generate shell tab-completion scripts (bash, zsh, fish, powershell).
+    Completion(CompletionArgs),
 }
 
 #[derive(Debug, Args)]
@@ -349,6 +360,40 @@ pub enum CatalogAction {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: McpAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// Start the ModelTorrent MCP server over stdio (JSON-RPC 2.0) for AI agents.
+    #[command(visible_alias = "start")]
+    Serve,
+    /// List all MCP tools exposed by `modeltorrent mcp serve`.
+    Tools,
+    /// Print a ready-to-paste MCP client config snippet (Claude, Cursor, Codex, Antigravity).
+    Config {
+        /// Optional override for the command path placed in the snippet (default: "modeltorrent").
+        #[arg(long, default_value = "modeltorrent")]
+        command: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct SchemaArgs {
+    /// Optional subcommand name to filter the schema to (e.g. "get", "publish", "mcp").
+    #[arg(long)]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionArgs {
+    /// Target shell for tab-completion generation.
+    pub shell: Shell,
+}
+
 /// Main CLI dispatcher.
 pub async fn run(cli: Cli) -> Result<()> {
     if cli.json && cli.is_ndjson() {
@@ -381,9 +426,11 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Catalog(args) => {
             cmd_catalog(&mut cfg, cli.config.as_deref(), args, cli.json).await
         }
+        Command::Mcp(args) => cmd_mcp(&cfg, cli.config.as_deref(), args, cli.json).await,
         Command::Doctor => cmd_doctor(&cfg, cli.config.as_deref(), cli.json).await,
         Command::Guide => cmd_guide(cli.json),
-        Command::Schema => cmd_schema(),
+        Command::Schema(args) => cmd_schema(args),
+        Command::Completion(args) => cmd_completion(args),
     }
 }
 
@@ -1418,8 +1465,62 @@ fn cmd_guide(as_json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_schema() -> Result<()> {
+fn cmd_schema(args: SchemaArgs) -> Result<()> {
     let schema = build_schema();
+    if let Some(cmd_name) = args.command {
+        let needle = cmd_name.trim().to_ascii_lowercase();
+        let found = schema.commands.into_iter().find(|c| {
+            c.name == needle || c.aliases.iter().any(|a| a.eq_ignore_ascii_case(&needle))
+        });
+        match found {
+            Some(cmd) => {
+                println!("{}", serde_json::to_string_pretty(&cmd)?);
+                return Ok(());
+            }
+            None => {
+                return Err(AppError::not_found(format!(
+                    "unknown subcommand '{cmd_name}' in schema"
+                ))
+                .with_hint("Run `modeltorrent schema` without --command to list all subcommands.")
+                .into());
+            }
+        }
+    }
     println!("{}", serde_json::to_string_pretty(&schema)?);
+    Ok(())
+}
+
+async fn cmd_mcp(
+    cfg: &AppConfig,
+    cfg_path: Option<&Path>,
+    args: McpArgs,
+    as_json: bool,
+) -> Result<()> {
+    match args.action {
+        McpAction::Serve => serve_stdio(cfg.clone(), cfg_path.map(Path::to_path_buf)).await,
+        McpAction::Tools => {
+            let tools = mcp_tool_catalog();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&tools)?);
+            } else {
+                println!("ModelTorrent MCP Tools (run `modeltorrent mcp serve` over stdio):");
+                for t in tools {
+                    let mode = if t.read_only { "read-only" } else { "mutates" };
+                    println!("  - {} [{}]: {}", t.name, mode, t.description);
+                }
+            }
+            Ok(())
+        }
+        McpAction::Config { command } => {
+            let snippet = mcp_client_config_snippet(&command, cfg_path);
+            println!("{}", serde_json::to_string_pretty(&snippet)?);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_completion(args: CompletionArgs) -> Result<()> {
+    let mut cmd = Cli::command();
+    generate(args.shell, &mut cmd, "modeltorrent", &mut std::io::stdout());
     Ok(())
 }

@@ -8,4 +8,5 @@ pub mod docs;
 pub mod engine;
 pub mod error;
 pub mod manifest;
+pub mod mcp;
 pub mod ui;

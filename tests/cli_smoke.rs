@@ -33,6 +33,51 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         .clone();
     let schema_json: serde_json::Value = serde_json::from_slice(&schema_out).unwrap();
     assert_eq!(schema_json["name"], "modeltorrent");
+    assert!(schema_json["mcp_tools"].as_array().unwrap().len() >= 9);
+
+    // Filtered schema for a single command
+    let get_schema_out = Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args(["schema", "--command", "get"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let get_schema: serde_json::Value = serde_json::from_slice(&get_schema_out).unwrap();
+    assert_eq!(get_schema["name"], "get");
+    assert!(!get_schema["args"].as_array().unwrap().is_empty());
+
+    // MCP introspection commands (`mcp tools --json` and `mcp config`)
+    let mcp_tools_out = Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args(["mcp", "tools", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let mcp_tools: serde_json::Value = serde_json::from_slice(&mcp_tools_out).unwrap();
+    assert_eq!(mcp_tools.as_array().unwrap().len(), 9);
+
+    let mcp_cfg_out = Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args(["mcp", "config"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let mcp_cfg: serde_json::Value = serde_json::from_slice(&mcp_cfg_out).unwrap();
+    assert_eq!(mcp_cfg["mcpServers"]["modeltorrent"]["command"], "modeltorrent");
+
+    // Shell completion generation
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args(["completion", "zsh"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("#compdef modeltorrent"));
 
     let doc_out = Command::cargo_bin("modeltorrent")
         .unwrap()

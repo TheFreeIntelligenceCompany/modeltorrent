@@ -1,5 +1,18 @@
 use serde::Serialize;
 
+use crate::mcp::{mcp_tool_catalog, McpToolSummary};
+
+/// Machine-readable argument/flag specification for a CLI subcommand.
+#[derive(Debug, Serialize)]
+pub struct ArgSpec {
+    pub name: &'static str,
+    pub flag: Option<&'static str>,
+    pub value_type: &'static str,
+    pub required: bool,
+    pub default: Option<&'static str>,
+    pub description: &'static str,
+}
+
 /// Machine-readable command specification emitted by `modeltorrent schema`.
 #[derive(Debug, Serialize)]
 pub struct CommandSpec {
@@ -8,6 +21,7 @@ pub struct CommandSpec {
     pub summary: &'static str,
     pub mutates_disk: bool,
     pub network: bool,
+    pub args: Vec<ArgSpec>,
     pub example: &'static str,
 }
 
@@ -19,25 +33,47 @@ pub struct ExitCodeSpec {
 }
 
 #[derive(Debug, Serialize)]
+pub struct EnvVarSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 pub struct CliSchema {
     pub name: &'static str,
     pub version: &'static str,
     pub purpose: &'static str,
     pub global_flags: &'static [&'static str],
+    pub env_vars: Vec<EnvVarSpec>,
     pub exit_codes: Vec<ExitCodeSpec>,
     pub commands: Vec<CommandSpec>,
+    pub mcp_tools: Vec<McpToolSummary>,
 }
 
-/// Return the machine-readable CLI contract for agents, scripts, and future UI frontends.
+/// Return the machine-readable CLI & MCP contract for agents, scripts, and future UI frontends.
 pub fn build_schema() -> CliSchema {
     CliSchema {
         name: "modeltorrent",
         version: env!("CARGO_PKG_VERSION"),
-        purpose: "Peer-to-peer BitTorrent CLI for discovering, downloading, verifying, and seeding OpenWeight AI/ML models.",
+        purpose: "Peer-to-peer BitTorrent CLI and MCP server for discovering, downloading, verifying, and seeding OpenWeight AI/ML models.",
         global_flags: &[
-            "--json (structured JSON output on stdout; errors return structured JSON + non-zero exit code)",
+            "--json (single structured JSON document on stdout; errors emit structured JSON + non-zero exit code)",
             "--config <path> / env MODELTORRENT_CONFIG (override config JSON path)",
-            "--non-interactive (disable ANSI spinners and progress bars)",
+            "--non-interactive / env MODELTORRENT_NON_INTERACTIVE (disable ANSI spinners and progress bars)",
+        ],
+        env_vars: vec![
+            EnvVarSpec {
+                name: "MODELTORRENT_CONFIG",
+                description: "Override the path to config.json.",
+            },
+            EnvVarSpec {
+                name: "MODELTORRENT_NON_INTERACTIVE",
+                description: "Disable spinners and interactive progress bars when set.",
+            },
+            EnvVarSpec {
+                name: "RUST_LOG",
+                description: "Control diagnostic tracing verbosity written to stderr (default: warn).",
+            },
         ],
         exit_codes: vec![
             ExitCodeSpec { code: 0, name: "ok", meaning: "Command completed successfully." },
@@ -54,6 +90,15 @@ pub fn build_schema() -> CliSchema {
                 summary: "Search the OpenWeight model catalog by query, family, format, quant, license, or max size.",
                 mutates_disk: false,
                 network: false,
+                args: vec![
+                    ArgSpec { name: "query", flag: None, value_type: "string", required: false, default: None, description: "Free-text search query." },
+                    ArgSpec { name: "format", flag: Some("--format"), value_type: "string", required: false, default: None, description: "Filter by weight format (gguf, safetensors, onnx)." },
+                    ArgSpec { name: "quant", flag: Some("--quant"), value_type: "string", required: false, default: None, description: "Filter by quantization tag (Q4_K_M, BF16, FP8, ...)." },
+                    ArgSpec { name: "family", flag: Some("--family"), value_type: "string", required: false, default: None, description: "Filter by model family (llama, qwen, deepseek, ...)." },
+                    ArgSpec { name: "license", flag: Some("--license"), value_type: "string", required: false, default: None, description: "Filter by OpenWeight license substring." },
+                    ArgSpec { name: "max_size_gb", flag: Some("--max-size-gb"), value_type: "f64", required: false, default: None, description: "Maximum model size in GiB." },
+                    ArgSpec { name: "catalog", flag: Some("--catalog"), value_type: "string[]", required: false, default: None, description: "Extra catalog JSON URLs or local paths." },
+                ],
                 example: "modeltorrent search qwen --format gguf --quant Q4_K_M --json",
             },
             CommandSpec {
@@ -62,6 +107,10 @@ pub fn build_schema() -> CliSchema {
                 summary: "Inspect a .torrent file, catalog model ID, or magnet URI without downloading.",
                 mutates_disk: false,
                 network: false,
+                args: vec![
+                    ArgSpec { name: "source", flag: None, value_type: "string", required: true, default: None, description: "Catalog model ID, .torrent file path, or magnet URI." },
+                    ArgSpec { name: "catalog", flag: Some("--catalog"), value_type: "string[]", required: false, default: None, description: "Extra catalog JSON URLs or local paths." },
+                ],
                 example: "modeltorrent info ./model.torrent --json",
             },
             CommandSpec {
@@ -70,6 +119,19 @@ pub fn build_schema() -> CliSchema {
                 summary: "Download an OpenWeight model by catalog ID, magnet URI, or .torrent path/URL.",
                 mutates_disk: true,
                 network: true,
+                args: vec![
+                    ArgSpec { name: "source", flag: None, value_type: "string", required: true, default: None, description: "Catalog ID, magnet URI, HTTP(S) .torrent URL, or local .torrent path." },
+                    ArgSpec { name: "output", flag: Some("--output"), value_type: "path", required: false, default: Some("<download_dir>"), description: "Parent directory for per-torrent isolated model folder." },
+                    ArgSpec { name: "only", flag: Some("--only"), value_type: "regex", required: false, default: None, description: "Only download files matching regex (incompatible with --verify)." },
+                    ArgSpec { name: "verify", flag: Some("--verify"), value_type: "bool", required: false, default: Some("false"), description: "Strictly verify modeltorrent.json SHA-256 & headers after download." },
+                    ArgSpec { name: "dry_run", flag: Some("--dry-run"), value_type: "bool", required: false, default: Some("false"), description: "Preview download plan without touching disk or network." },
+                    ArgSpec { name: "overwrite", flag: Some("--overwrite"), value_type: "bool", required: false, default: Some("false"), description: "Allow overwriting existing files." },
+                    ArgSpec { name: "seed", flag: Some("--seed"), value_type: "bool", required: false, default: Some("false"), description: "Keep seeding after completion." },
+                    ArgSpec { name: "ratio", flag: Some("--ratio"), value_type: "f64", required: false, default: None, description: "Seed until upload/download ratio is reached." },
+                    ArgSpec { name: "peer", flag: Some("--peer"), value_type: "ip:port[]", required: false, default: None, description: "Direct initial peer addresses for LAN/private swarms." },
+                    ArgSpec { name: "ndjson", flag: Some("--ndjson"), value_type: "bool", required: false, default: Some("false"), description: "Stream typed one-line JSON events (progress, complete, error); conflicts with --json." },
+                    ArgSpec { name: "timeout", flag: Some("--timeout"), value_type: "u64", required: false, default: Some("0"), description: "Timeout in seconds (0 = unlimited)." },
+                ],
                 example: "modeltorrent get ./model.torrent --output ./models --verify --peer 10.0.0.5:6881",
             },
             CommandSpec {
@@ -78,6 +140,15 @@ pub fn build_schema() -> CliSchema {
                 summary: "Generate modeltorrent.json SHA-256 manifest + .torrent for an OpenWeight model and optionally seed.",
                 mutates_disk: true,
                 network: false,
+                args: vec![
+                    ArgSpec { name: "path", flag: None, value_type: "path", required: true, default: None, description: "Local OpenWeight model directory or weight file." },
+                    ArgSpec { name: "license", flag: Some("--license"), value_type: "string", required: true, default: None, description: "Explicit OpenWeight license identifier (e.g. Apache-2.0, MIT)." },
+                    ArgSpec { name: "output", flag: Some("--output"), value_type: "path", required: false, default: Some("<name>.torrent"), description: "Destination .torrent path." },
+                    ArgSpec { name: "dry_run", flag: Some("--dry-run"), value_type: "bool", required: false, default: Some("false"), description: "Fast non-hashing preview of manifest & torrent plan." },
+                    ArgSpec { name: "seed", flag: Some("--seed"), value_type: "bool", required: false, default: Some("false"), description: "Start seeding immediately after creation." },
+                    ArgSpec { name: "ready_file", flag: Some("--ready-file"), value_type: "path", required: false, default: None, description: "Atomically write JSON readiness file once live (requires --seed)." },
+                    ArgSpec { name: "register", flag: Some("--register"), value_type: "bool", required: false, default: Some("false"), description: "Register model in local OpenWeight catalog." },
+                ],
                 example: "modeltorrent publish ./my-openweight-model --license Apache-2.0 --seed --ready-file /tmp/seed.json",
             },
             CommandSpec {
@@ -86,14 +157,24 @@ pub fn build_schema() -> CliSchema {
                 summary: "Seed an existing OpenWeight model directory, weight file, or .torrent to peers.",
                 mutates_disk: false,
                 network: true,
+                args: vec![
+                    ArgSpec { name: "target", flag: None, value_type: "path", required: true, default: None, description: "Model directory, weight file, or .torrent file." },
+                    ArgSpec { name: "data_dir", flag: Some("--data-dir"), value_type: "path", required: false, default: None, description: "Data directory when seeding from a .torrent file." },
+                    ArgSpec { name: "listen_port", flag: Some("--listen-port"), value_type: "u16", required: false, default: Some("0"), description: "TCP/uTP listen port (0 = ephemeral)." },
+                    ArgSpec { name: "ready_file", flag: Some("--ready-file"), value_type: "path", required: false, default: None, description: "Atomically write JSON readiness file once live." },
+                    ArgSpec { name: "ndjson", flag: Some("--ndjson"), value_type: "bool", required: false, default: Some("false"), description: "Stream typed one-line JSON events (ready, progress, error)." },
+                ],
                 example: "modeltorrent seed ./my-openweight-model --listen-port 6881 --ready-file /tmp/seed.json",
             },
             CommandSpec {
                 name: "verify",
                 aliases: &[],
-                summary: "Verify SHA-256 checksums and GGUF/SafeTensors headers against modeltorrent.json.",
+                summary: "Verify SHA-256 checksums, exact file membership, and GGUF/SafeTensors headers against modeltorrent.json.",
                 mutates_disk: false,
                 network: false,
+                args: vec![
+                    ArgSpec { name: "path", flag: None, value_type: "path", required: true, default: None, description: "Model directory or modeltorrent.json path." },
+                ],
                 example: "modeltorrent verify ./models/my-openweight-model --json",
             },
             CommandSpec {
@@ -102,6 +183,9 @@ pub fn build_schema() -> CliSchema {
                 summary: "List locally downloaded OpenWeight models and manifest status.",
                 mutates_disk: false,
                 network: false,
+                args: vec![
+                    ArgSpec { name: "dir", flag: Some("--dir"), value_type: "path", required: false, default: Some("<download_dir>"), description: "Directory to inspect." },
+                ],
                 example: "modeltorrent list --json",
             },
             CommandSpec {
@@ -110,7 +194,21 @@ pub fn build_schema() -> CliSchema {
                 summary: "Manage community OpenWeight catalog JSON feeds (list, add, remove, export).",
                 mutates_disk: true,
                 network: false,
+                args: vec![
+                    ArgSpec { name: "action", flag: None, value_type: "list|add|remove|export", required: true, default: None, description: "Catalog management subcommand." },
+                ],
                 example: "modeltorrent catalog add https://example.org/openweight-catalog.json",
+            },
+            CommandSpec {
+                name: "mcp",
+                aliases: &[],
+                summary: "Run or inspect the built-in Model Context Protocol (MCP) server for AI agents (serve, tools, config).",
+                mutates_disk: false,
+                network: false,
+                args: vec![
+                    ArgSpec { name: "action", flag: None, value_type: "serve|tools|config", required: true, default: None, description: "Start stdio MCP server, list exposed tools, or print client config JSON." },
+                ],
+                example: "modeltorrent mcp serve",
             },
             CommandSpec {
                 name: "doctor",
@@ -118,6 +216,7 @@ pub fn build_schema() -> CliSchema {
                 summary: "Run environment, disk, config, and BitTorrent socket diagnostics.",
                 mutates_disk: false,
                 network: false,
+                args: vec![],
                 example: "modeltorrent doctor --json",
             },
             CommandSpec {
@@ -126,24 +225,40 @@ pub fn build_schema() -> CliSchema {
                 summary: "Print a concise human + AI-agent quickstart cookbook.",
                 mutates_disk: false,
                 network: false,
+                args: vec![],
                 example: "modeltorrent guide --json",
             },
             CommandSpec {
                 name: "schema",
                 aliases: &[],
-                summary: "Print the machine-readable CLI command & exit-code contract as JSON.",
+                summary: "Print the machine-readable CLI + MCP contract as JSON (optionally filtered with --command).",
                 mutates_disk: false,
                 network: false,
-                example: "modeltorrent schema",
+                args: vec![
+                    ArgSpec { name: "command", flag: Some("--command"), value_type: "string", required: false, default: None, description: "Filter schema to a single subcommand." },
+                ],
+                example: "modeltorrent schema --command get",
+            },
+            CommandSpec {
+                name: "completion",
+                aliases: &[],
+                summary: "Generate shell completion scripts (bash, zsh, fish, powershell).",
+                mutates_disk: false,
+                network: false,
+                args: vec![
+                    ArgSpec { name: "shell", flag: None, value_type: "bash|zsh|fish|powershell", required: true, default: None, description: "Target shell." },
+                ],
+                example: "modeltorrent completion zsh > _modeltorrent",
             },
         ],
+        mcp_tools: mcp_tool_catalog(),
     }
 }
 
 /// Human-readable quickstart cookbook printed by `modeltorrent guide`.
 pub fn render_guide_text() -> String {
-    r#"ModelTorrent — Quickstart & Agent Guide (OpenWeight AI/ML Models)
-=================================================================
+    r#"ModelTorrent — Quickstart, Agent & MCP Guide (OpenWeight AI/ML Models)
+======================================================================
 
 1. DISCOVER OPENWEIGHT MODELS
    modeltorrent search llama --format gguf --quant Q4_K_M
@@ -166,16 +281,27 @@ pub fn render_guide_text() -> String {
    # Creates modeltorrent.json (SHA-256 + GGUF/SafeTensors check) + .torrent and seeds
    modeltorrent publish ./my-openweight-model --license "Apache-2.0" --seed --ready-file /tmp/seed.json
 
-4. AGENT & AUTOMATION TIPS
+4. MCP SERVER FOR AI AGENTS (CLAUDE, CODEX, CURSOR, ANTIGRAVITY)
+   # Start the official stdio MCP server (JSON-RPC 2.0 over stdin/stdout)
+   modeltorrent mcp serve
+
+   # List all MCP tools exposed by ModelTorrent
+   modeltorrent mcp tools --json
+
+   # Print ready-to-paste MCP client config JSON
+   modeltorrent mcp config
+
+5. AGENT & AUTOMATION TIPS
    - Pass `--json` to any command for a single deterministic JSON document (including errors).
    - Pass `--ndjson` (mutually exclusive with `--json`) to `get` or `seed` for typed one-line
      events: `ready`, `progress`, `complete`, `error`.
    - Pass `--ready-file <path>` to `publish --seed` or `seed` to atomically write
      `{"infohash", "magnet_uri", "listen_port", "torrent_path"}` once the seed is LIVE.
    - Progress bars and ANSI colors auto-disable when stdout is piped (not a TTY).
-   - Run `modeltorrent schema` for the full machine-readable command contract.
+   - Run `modeltorrent schema` (or `modeltorrent schema --command get`) for the full JSON contract.
+   - Run `modeltorrent completion zsh` (or bash/fish/powershell) for tab completion.
 
-5. EXIT CODES
+6. EXIT CODES
    0    ok                   Command succeeded
    1    runtime_error        Network, session, or I/O error
    2    usage_error          Invalid flags, rate, regex, or piece size

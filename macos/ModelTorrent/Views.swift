@@ -191,11 +191,24 @@ struct DaemonDownView: View {
         Image(systemName: "network.slash")
             .font(.system(size: compact ? 28 : 44, weight: .light)).foregroundStyle(.secondary)
         Text("Can’t reach \(store.node.name)").font(compact ? .headline : .title3.weight(.semibold))
-        Text(store.node.baseURL).font(.callout.monospaced()).foregroundStyle(.secondary)
+        Text(store.node.summary).font(.callout.monospaced()).foregroundStyle(.secondary)
         if let reason { Text(reason).font(.caption).foregroundStyle(.tertiary) }
-        Text("Check that the daemon is running there and that your SSH tunnel is open:")
-            .font(.callout).foregroundStyle(.secondary)
-        CommandBox(command: "ssh -N -L \(URL(string: store.node.baseURL)?.port ?? 17878):127.0.0.1:7878 you@mac-studio")
+        if store.node.ssh != nil {
+            Text("ModelTorrent keeps retrying the SSH tunnel. If it connects but nothing answers, the daemon isn’t running on that Mac.")
+                .font(.callout).foregroundStyle(.secondary)
+            Button { Task { await store.startRemoteDaemon() } } label: {
+                Label("Start Daemon on \(store.node.name) (experimental)", systemImage: "power")
+            }
+            .glassButton()
+            .help("Runs ~/.local/bin/modeltorrent daemon start over SSH, detached with nohup")
+            if let err = store.launchError {
+                Text(err).font(.caption.monospaced()).foregroundStyle(.red).lineLimit(4).textSelection(.enabled)
+            }
+        } else {
+            Text("Check that the daemon is running there and that your SSH tunnel is open:")
+                .font(.callout).foregroundStyle(.secondary)
+            CommandBox(command: "ssh -N -L \(URL(string: store.node.baseURL)?.port ?? 17878):127.0.0.1:7878 you@mac-studio")
+        }
     }
 }
 

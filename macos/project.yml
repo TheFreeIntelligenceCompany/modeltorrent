@@ -40,6 +40,8 @@ targets:
       - ModelTorrent/Models.swift
       - ModelTorrent/Daemon.swift
       - ModelTorrent/Store.swift
+      - ModelTorrent/Remote.swift
+      - ModelTorrent/Integrations.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

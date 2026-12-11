@@ -3,12 +3,15 @@ import Foundation
 import Observation
 import UserNotifications
 
-/// A daemon the app can talk to. "This Mac" is built in; others are user-added base URLs,
-/// normally an SSH tunnel to another Mac (`ssh -N -L 17878:127.0.0.1:7878 studio`).
+/// A daemon the app can talk to. "This Mac" is built in. Others are either an SSH node, where the
+/// app owns the tunnel, or a direct base URL for a port the user already forwarded.
 struct Node: Codable, Identifiable, Hashable, Sendable {
     var id: UUID
     var name: String
-    var baseURL: String
+    var baseURL: String            // This Mac and direct-URL nodes
+    var ssh: SSHTarget? = nil      // SSH nodes; the URL comes from the tunnel
+
+    var summary: String { ssh.map { "ssh \($0.destination) → :\($0.remotePort)" } ?? baseURL }
 
     static let localID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
     /// `MODELTORRENT_DAEMON_URL` wins, as in the CLI and TUI (only visible when launched from a shell).
@@ -45,7 +48,9 @@ final class DaemonStore {
     /// Per-row state, keyed by infohash.
     private(set) var verifyBadge: [String: VerifyBadge] = [:]
     private(set) var rowError: [String: String] = [:]
-    private(set) var ggufPath: [String: String] = [:]
+    private(set) var weights: [String: Integrations.Weights] = [:]
+    /// Progress or result of Open with Ollama / LM Studio.
+    private(set) var rowInfo: [String: String] = [:]
 
     /// Transient message for the add field and drop target.
     var notice: String?
@@ -63,6 +68,9 @@ final class DaemonStore {
     private(set) var launchedPID: pid_t?
     private(set) var launchError: String?
     var binaryURL: URL? { LocalDaemon.binary() }
+
+    /// The SSH tunnel for the selected node, when it is an SSH node.
+    let tunnel = Tunnel()
 
     // Polling
     private var visibleSurfaces = 0
@@ -87,7 +95,11 @@ final class DaemonStore {
            remoteNodes.contains(where: { $0.id == id }) {
             selectedNodeID = id
         }
+        if let ssh = node.ssh { tunnel.start(ssh) }
     }
+
+    /// Called when the app quits: end the ssh process this app started.
+    func shutdown() { tunnel.stop() }
 
     // MARK: Derived values
 
@@ -131,7 +143,18 @@ final class DaemonStore {
 
     func refresh() async {
         let node = self.node
-        guard let url = URL(string: node.baseURL) else {
+        let url: URL
+        if let ssh = node.ssh {
+            if tunnel.state == .idle { tunnel.start(ssh) }
+            guard let u = tunnel.baseURL else {
+                failures += 1
+                if case .failed(let why) = tunnel.state { connection = .offline(why) }
+                return
+            }
+            url = u
+        } else if let u = URL(string: node.baseURL) {
+            url = u
+        } else {
             connection = .offline("“\(node.baseURL)” is not a valid URL.")
             return
         }
@@ -139,6 +162,7 @@ final class DaemonStore {
             let s = try await DaemonClient(baseURL: url).status()
             guard node.id == selectedNodeID else { return }   // node switched mid-request
             apply(s)
+            if node.ssh != nil { tunnel.markConnected() }
             connection = .online
             failures = 0
         } catch is CancellationError {
@@ -146,7 +170,13 @@ final class DaemonStore {
         } catch {
             guard node.id == selectedNodeID else { return }
             failures += 1
-            connection = .offline(error.localizedDescription)
+            if node.ssh != nil, case .failed(let why) = tunnel.state {
+                connection = .offline(why)
+            } else if node.ssh != nil, tunnel.state == .connecting, failures < 4 {
+                connection = .connecting   // ssh is still setting up the forward
+            } else {
+                connection = .offline(error.localizedDescription)
+            }
         }
     }
 
@@ -158,8 +188,8 @@ final class DaemonStore {
             Task { await self.verify(t, notify: true) }
         }
         if node.isLocal {
-            for t in new.torrents where t.stats.finished && (old[t.infohash]?.stats.finished != true || ggufPath[t.infohash] == nil) {
-                ggufPath[t.infohash] = Self.findGGUF(in: t.outputFolder)
+            for t in new.torrents where t.stats.finished && (old[t.infohash]?.stats.finished != true || weights[t.infohash] == nil) {
+                weights[t.infohash] = Integrations.scan(t.outputFolder)
             }
         }
         if status != new { status = new }
@@ -177,8 +207,11 @@ final class DaemonStore {
         history = []
         verifyBadge = [:]
         rowError = [:]
-        ggufPath = [:]
+        weights = [:]
+        rowInfo = [:]
         failures = 0
+        tunnel.stop()
+        if let ssh = node.ssh { tunnel.start(ssh) }
         connection = .connecting
         restartPolling()
     }
@@ -193,6 +226,36 @@ final class DaemonStore {
         remoteNodes.append(Node(id: UUID(), name: label.isEmpty ? (url.host ?? trimmed) : label, baseURL: trimmed))
         saveNodes()
         return nil
+    }
+
+    func addSSHNode(name: String, target: SSHTarget) -> String? {
+        if let problem = target.problem { return problem }
+        let label = name.trimmingCharacters(in: .whitespaces)
+        remoteNodes.append(Node(id: UUID(), name: label.isEmpty ? target.host : label, baseURL: "", ssh: target))
+        saveNodes()
+        return nil
+    }
+
+    /// Opens a throwaway tunnel (for SSH) and calls GET /v1/status. Returns a one-line result.
+    func testConnection(ssh: SSHTarget?, baseURL: String) async -> String {
+        guard let ssh else {
+            guard let u = URL(string: baseURL) else { return "Not a valid URL." }
+            do { let s = try await DaemonClient(baseURL: u).status(); return "Connected: \(s.torrentCount) torrents, up \(Fmt.uptime(s.uptimeSecs))." }
+            catch { return "Failed: \(error.localizedDescription)" }
+        }
+        let t = Tunnel()
+        t.start(ssh)
+        defer { t.stop() }
+        var last = "Timed out after 15 seconds."
+        for _ in 0..<15 {
+            if case .failed(let why) = t.state { return "Failed: \(why)" }
+            if let u = t.baseURL, let s = try? await DaemonClient(baseURL: u).status() {
+                return "Connected: \(s.torrentCount) torrents, up \(Fmt.uptime(s.uptimeSecs))."
+            }
+            last = t.state == .connecting ? "The tunnel opened, but no daemon answered on port \(ssh.remotePort)." : last
+            try? await Task.sleep(for: .seconds(1))
+        }
+        return "Failed: \(last)"
     }
 
     func removeNode(_ id: UUID) {
@@ -308,6 +371,14 @@ final class DaemonStore {
         }
     }
 
+    /// Experimental: `ssh host 'nohup ~/.local/bin/modeltorrent daemon start &'` for SSH nodes.
+    func startRemoteDaemon() async {
+        guard let ssh = node.ssh else { return }
+        launchError = await RemoteDaemon.start(ssh)
+        failures = 0
+        restartPolling()
+    }
+
     /// SIGINT, not SIGTERM: the daemon only shuts down cleanly on Ctrl-C.
     func stopDaemon() {
         guard canStopDaemon, let pid = launchedPID else { return }
@@ -316,16 +387,31 @@ final class DaemonStore {
         restartPolling()
     }
 
-    // MARK: Files
+    // MARK: Other apps (This Mac only)
 
-    nonisolated static func findGGUF(in folder: String) -> String? {
-        let root = URL(filePath: folder)
-        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
-                                                      options: [.skipsHiddenFiles]) else { return nil }
-        let hits = e.compactMap { $0 as? URL }.filter { $0.pathExtension.lowercased() == "gguf" }
-        // Split models (…-00001-of-00003.gguf) load from the first shard.
-        return hits.map(\.path).sorted().first
+    func openWithOllama(_ t: Torrent) async {
+        guard let gguf = weights[t.infohash]?.gguf else { return }
+        rowInfo[t.infohash] = "Importing into Ollama…"
+        do {
+            try await Integrations.openWithOllama(gguf: gguf, name: t.name)
+            rowInfo[t.infohash] = "Opened in Ollama as \(Integrations.modelName(t.name))"
+        } catch {
+            rowInfo[t.infohash] = "Ollama: \(error.localizedDescription)"
+        }
     }
+
+    func openWithLMStudio(_ t: Torrent) async {
+        let w = weights[t.infohash]
+        rowInfo[t.infohash] = "Opening in LM Studio…"
+        do {
+            let tip = try await Integrations.openWithLMStudio(gguf: w?.gguf, folder: t.outputFolder, name: t.name)
+            rowInfo[t.infohash] = tip ?? "Linked into LM Studio"
+        } catch {
+            rowInfo[t.infohash] = "LM Studio: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Files
 
     nonisolated static func llamaCommand(_ path: String) -> String {
         "llama-cli -m \"\(path.replacingOccurrences(of: "\"", with: "\\\""))\""

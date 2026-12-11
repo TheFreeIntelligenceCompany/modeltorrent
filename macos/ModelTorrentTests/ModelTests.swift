@@ -118,8 +118,37 @@ final class ModelTests: XCTestCase {
 
         try Data().write(to: dir.appending(path: "model-00002-of-00002.gguf"))
         try Data().write(to: dir.appending(path: "model-00001-of-00002.gguf"))
-        let gguf = try XCTUnwrap(DaemonStore.findGGUF(in: dir.path))
-        XCTAssertTrue(gguf.hasSuffix("model-00001-of-00002.gguf"))
+        let w = Integrations.scan(dir.path)
+        XCTAssertTrue(try XCTUnwrap(w.gguf).hasSuffix("model-00001-of-00002.gguf"))
+        XCTAssertFalse(w.hasSafetensors)
         XCTAssertEqual(DaemonStore.llamaCommand("/a b/m.gguf"), #"llama-cli -m "/a b/m.gguf""#)
+    }
+
+    func testSSHArgumentsAndFreePort() throws {
+        let t = SSHTarget(host: "studio", user: "agent", port: 2222, identityFile: "/k/id key", remotePort: 7979)
+        XCTAssertNil(t.problem)
+        XCTAssertEqual(t.tunnelArguments(localPort: 50001), [
+            "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "/k/id key", "-p", "2222",
+            "-L", "50001:127.0.0.1:7979", "agent@studio"])
+        let alias = SSHTarget(host: "mac-studio")
+        XCTAssertEqual(alias.tunnelArguments(localPort: 1).suffix(3), ["-L", "1:127.0.0.1:7878", "mac-studio"])
+        XCTAssertNotNil(SSHTarget(host: "-oProxyCommand=x").problem, "no option injection through the host")
+        XCTAssertNotNil(SSHTarget(host: "a b").problem)
+        XCTAssertNotNil(SSHTarget(host: "h", user: "x;rm").problem)
+
+        let port = try XCTUnwrap(Ports.free())
+        XCTAssertTrue((1024...65535).contains(port))
+    }
+
+    func testOllamaHelpers() {
+        XCTAssertEqual(Integrations.modelfile(gguf: "/m/a b.gguf"), "FROM /m/a b.gguf\n")
+        XCTAssertEqual(Integrations.modelName("Qwen2.5-7B-Instruct-GGUF-Q4_K_M"), "qwen2.5-7b-instruct-gguf-q4_k_m")
+        XCTAssertEqual(Integrations.modelName("  Llama 3 (8B)!! "), "llama-3-8b")
+        XCTAssertEqual(Integrations.modelName("模型"), "model")
+        XCTAssertEqual(Integrations.shellQuote("it's"), "'it'\\''s'")
+        let script = Integrations.terminalScript(ollama: "/opt/homebrew/bin/ollama", model: "o'k\"x")
+        // shell: '/opt/homebrew/bin/ollama' 'run' 'o'\''k"x'  then AppleScript-escaped: \ and \"
+        XCTAssertTrue(script.contains(#"do script "'/opt/homebrew/bin/ollama' 'run' 'o'\\''k\"x'""#), script)
     }
 }

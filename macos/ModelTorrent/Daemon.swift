@@ -101,11 +101,12 @@ enum LocalDaemon {
         return port
     }
 
-    /// App bundle helper first, then cargo and Homebrew installs. A GUI app has no shell PATH.
+    /// App bundle helper first, then ~/.local/bin, cargo and Homebrew installs. A GUI app has no shell PATH.
     static func binary() -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [
             Bundle.main.bundleURL.appending(path: "Contents/Helpers/modeltorrent"),
+            home.appending(path: ".local/bin/modeltorrent"),
             home.appending(path: ".cargo/bin/modeltorrent"),
             URL(filePath: "/opt/homebrew/bin/modeltorrent"),
         ].first { FileManager.default.isExecutableFile(atPath: $0.path) }

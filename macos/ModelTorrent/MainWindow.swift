@@ -68,7 +68,7 @@ private struct NodeSwitcher: View {
         Menu {
             Picker("Node", selection: Binding(get: { store.selectedNodeID }, set: { store.select($0) })) {
                 ForEach(store.nodes) { n in
-                    Label(n.name, systemImage: n.isLocal ? "laptopcomputer" : "server.rack").tag(n.id)
+                    Label(n.name, systemImage: n.isLocal ? "laptopcomputer" : n.ssh != nil ? "lock.shield" : "server.rack").tag(n.id)
                 }
             }
             .pickerStyle(.inline)
@@ -119,6 +119,7 @@ private struct TorrentList: View {
     var store: DaemonStore
     var filter: Filter
     @State private var removing: Torrent?
+    @State private var toOllama: Torrent?
     @State private var showAdd = false
 
     var body: some View {
@@ -135,7 +136,7 @@ private struct TorrentList: View {
                             .frame(maxHeight: .infinity)
                     } else {
                         List(rows) { t in
-                            TorrentRow(store: store, torrent: t, onRemove: { removing = t })
+                            TorrentRow(store: store, torrent: t, onRemove: { removing = t }, onOllama: { toOllama = t })
                         }
                         .listStyle(.inset)
                         .scrollContentBackground(.hidden)
@@ -175,6 +176,15 @@ private struct TorrentList: View {
         } message: { t in
             Text("The daemon stops downloading and seeding it. The files in \(t.outputFolder) stay on disk unless you choose Delete Files, which can’t be undone.")
         }
+        .confirmationDialog("Open “\(toOllama?.name ?? "")” with Ollama?", isPresented: Binding(
+            get: { toOllama != nil }, set: { if !$0 { toOllama = nil } }
+        ), presenting: toOllama) { t in
+            Button("Import and Open") { Task { await store.openWithOllama(t) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { t in
+            let size = store.weights[t.infohash]?.gguf.map { Fmt.bytes(Integrations.fileSize($0)) } ?? "?"
+            Text("Ollama copies the GGUF into its own model storage, so this uses about \(size) more disk space. Then Terminal opens with “ollama run \(Integrations.modelName(t.name))”.")
+        }
     }
 
     private var emptyTitle: String {
@@ -213,6 +223,7 @@ private struct TorrentRow: View {
     var store: DaemonStore
     var torrent: Torrent
     var onRemove: () -> Void
+    var onOllama: () -> Void
 
     var body: some View {
         let phase = torrent.phase
@@ -239,12 +250,16 @@ private struct TorrentRow: View {
                 if let err = store.rowError[torrent.infohash] ?? s.error {
                     Text(err).font(.caption).foregroundStyle(.red).lineLimit(2).textSelection(.enabled)
                 }
+                if let info = store.rowInfo[torrent.infohash] {
+                    Text(info).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                }
             }
-            if phase != .error && !s.finished {
-                PauseButton(store: store, torrent: torrent)
-            }
+            // Keep the slot when hidden so every row's bar ends at the same x.
+            let canPause = phase != .error && !s.finished
+            PauseButton(store: store, torrent: torrent)
+                .opacity(canPause ? 1 : 0).disabled(!canPause).accessibilityHidden(!canPause)
             Menu {
-                TorrentActions(store: store, torrent: torrent, onRemove: onRemove)
+                TorrentActions(store: store, torrent: torrent, onRemove: onRemove, onOllama: onOllama)
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -252,7 +267,7 @@ private struct TorrentRow: View {
             .accessibilityLabel("Actions for \(torrent.name)")
         }
         .padding(.vertical, 6)
-        .contextMenu { TorrentActions(store: store, torrent: torrent, onRemove: onRemove) }
+        .contextMenu { TorrentActions(store: store, torrent: torrent, onRemove: onRemove, onOllama: onOllama) }
     }
 
     private func detail(_ phase: Phase) -> String {
@@ -274,17 +289,33 @@ private struct TorrentActions: View {
     var store: DaemonStore
     var torrent: Torrent
     var onRemove: () -> Void
+    var onOllama: () -> Void
 
     var body: some View {
+        // Local-file actions only make sense for a daemon on this Mac; show them disabled otherwise.
         let local = store.node.isLocal
-        if local {
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: torrent.outputFolder)])
-            }
+        let suffix = local ? "" : " (This Mac only)"
+        let w = store.weights[torrent.infohash]
+        Button("Reveal in Finder" + suffix) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: torrent.outputFolder)])
         }
+        .disabled(!local)
         Button("Copy Path") { copy(torrent.outputFolder) }
-        if local, let gguf = store.ggufPath[torrent.infohash] {
-            Button("Copy llama-cli Command") { copy(DaemonStore.llamaCommand(gguf)) }
+        if !local {
+            Button("Copy llama-cli Command" + suffix) {}.disabled(true)
+            Button("Open with Ollama" + suffix) {}.disabled(true)
+            Button("Open with LM Studio" + suffix) {}.disabled(true)
+        } else {
+            if let gguf = w?.gguf {
+                Button("Copy llama-cli Command") { copy(DaemonStore.llamaCommand(gguf)) }
+                if Integrations.ollama != nil {
+                    Button("Open with Ollama…", action: onOllama)
+                }
+            }
+            if (w?.gguf != nil && (Integrations.lms != nil || Integrations.lmStudioApp != nil))
+                || (w?.hasSafetensors == true && Integrations.lmStudioApp != nil) {
+                Button("Open with LM Studio") { Task { await store.openWithLMStudio(torrent) } }
+            }
         }
         Button("Copy Magnet Link") { copy(torrent.magnetUri) }
         Divider()
@@ -304,9 +335,6 @@ private struct SettingsView: View {
     var store: DaemonStore
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
-    @State private var newName = ""
-    @State private var newURL = ""
-    @State private var nodeError: String?
 
     var body: some View {
         Form {
@@ -323,13 +351,14 @@ private struct SettingsView: View {
                 if let loginError { Text(loginError).foregroundStyle(.red).font(.caption) }
             }
 
-            Section {
+            Section("Nodes") {
                 ForEach(store.nodes) { n in
                     HStack {
-                        Image(systemName: n.isLocal ? "laptopcomputer" : "server.rack").foregroundStyle(.secondary)
+                        Image(systemName: n.isLocal ? "laptopcomputer" : n.ssh != nil ? "lock.shield" : "server.rack")
+                            .foregroundStyle(.secondary).frame(width: 20)
                         VStack(alignment: .leading) {
                             Text(n.name)
-                            Text(n.baseURL).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Text(n.summary).font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if n.id == store.selectedNodeID {
@@ -343,29 +372,16 @@ private struct SettingsView: View {
                         }
                     }
                 }
-                HStack {
-                    TextField("Name", text: $newName).frame(maxWidth: 140)
-                    TextField("Base URL, e.g. http://127.0.0.1:17878", text: $newURL)
-                    Button("Add Node") {
-                        nodeError = store.addNode(name: newName, baseURL: newURL)
-                        if nodeError == nil { newName = ""; newURL = "" }
+                if let ssh = store.node.ssh {
+                    LabeledContent("Tunnel") {
+                        Text(tunnelText).foregroundStyle(store.tunnel.state == .connected ? .green : .secondary)
+                            .lineLimit(3).textSelection(.enabled)
                     }
-                    .disabled(newURL.isEmpty)
+                    .help("ssh \(ssh.tunnelArguments(localPort: store.tunnel.localPort ?? 0).joined(separator: " "))")
                 }
-                if let nodeError { Text(nodeError).foregroundStyle(.red).font(.caption) }
-                if let host = URL(string: newURL)?.host, !["127.0.0.1", "localhost", "::1"].contains(host) {
-                    Text("This address is not on this Mac. The daemon’s API has no authentication, so reach other Macs through an SSH tunnel instead of exposing the port.")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-            } header: {
-                Text("Nodes")
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("To watch another Mac, such as a Mac Studio, forward its daemon port to this Mac over SSH and add the forwarded address as a node. The daemon only listens on 127.0.0.1 and has no authentication, so never expose its port to a network.")
-                    CommandBox(command: "ssh -N -L 17878:127.0.0.1:7878 you@mac-studio")
-                }
-                .font(.caption).foregroundStyle(.secondary)
             }
+
+            AddNodeSection(store: store)
 
             Section("Daemon on This Mac") {
                 LabeledContent("Control port", value: "\(store.localPort)")
@@ -401,6 +417,15 @@ private struct SettingsView: View {
         }
     }
 
+    private var tunnelText: String {
+        switch store.tunnel.state {
+        case .idle: "Not started"
+        case .connecting: "Connecting through local port \(store.tunnel.localPort ?? 0)…"
+        case .connected: "Connected through local port \(store.tunnel.localPort ?? 0)"
+        case .failed(let why): "Failed: \(why). Retrying…"
+        }
+    }
+
     private func setLogin(_ on: Bool) {
         loginError = nil
         do {
@@ -409,5 +434,100 @@ private struct SettingsView: View {
             loginError = error.localizedDescription
         }
         loginStatus = SMAppService.mainApp.status
+    }
+}
+
+/// Add an SSH node (the app runs the tunnel) or a direct URL for an already-forwarded port.
+private struct AddNodeSection: View {
+    var store: DaemonStore
+    enum Kind: String, CaseIterable { case ssh = "SSH", url = "Direct URL" }
+    @State private var kind = Kind.ssh
+    @State private var name = ""
+    @State private var host = ""
+    @State private var user = ""
+    @State private var sshPort = ""
+    @State private var identity = ""
+    @State private var remotePort = "7878"
+    @State private var url = ""
+    @State private var result: String?
+    @State private var testing = false
+
+    private var target: SSHTarget {
+        SSHTarget(host: host.trimmingCharacters(in: .whitespaces), user: user.trimmingCharacters(in: .whitespaces),
+                  port: Int(sshPort), identityFile: identity.isEmpty ? nil : identity,
+                  remotePort: Int(remotePort) ?? 7878)
+    }
+
+    var body: some View {
+        Section {
+            Picker("Connect with", selection: $kind) {
+                ForEach(Kind.allCases, id: \.self) { Text($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            TextField("Name", text: $name, prompt: Text("Mac Studio"))
+            if kind == .ssh {
+                TextField("Host", text: $host, prompt: Text("studio.local, 100.71.40.63 or an ~/.ssh/config alias"))
+                TextField("User", text: $user, prompt: Text("Optional"))
+                TextField("SSH port", text: $sshPort, prompt: Text("22"))
+                LabeledContent("Identity file") {
+                    HStack {
+                        Text(identity.isEmpty ? "Default keys and ssh-agent" : identity)
+                            .foregroundStyle(identity.isEmpty ? .secondary : .primary).lineLimit(1).truncationMode(.middle)
+                        Button("Choose…", action: chooseKey)
+                        if !identity.isEmpty { Button("Clear") { identity = "" } }
+                    }
+                }
+                TextField("Daemon port on that Mac", text: $remotePort, prompt: Text("7878"))
+            } else {
+                TextField("Base URL", text: $url, prompt: Text("http://127.0.0.1:17878"))
+                if let h = URL(string: url)?.host, !["127.0.0.1", "localhost", "::1"].contains(h) {
+                    Text("This address is not on this Mac. The daemon’s API has no authentication, so use an SSH node instead of exposing the port.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+            HStack {
+                if let result {
+                    Text(result).font(.caption).foregroundStyle(result.hasPrefix("Connected") ? .green : .red)
+                        .lineLimit(3).textSelection(.enabled)
+                }
+                Spacer()
+                if testing { ProgressView().controlSize(.small) }
+                Button("Test Connection", action: test).disabled(testing || (kind == .ssh ? host.isEmpty : url.isEmpty))
+                Button("Add Node", action: add).disabled(kind == .ssh ? host.isEmpty : url.isEmpty)
+            }
+        } header: {
+            Text("Add Node")
+        } footer: {
+            Text(kind == .ssh
+                 ? "ModelTorrent opens an SSH tunnel to the daemon on that Mac, which only listens on 127.0.0.1. SSH runs without prompts, so use a key or ssh-agent; passwords won’t work. Host aliases from ~/.ssh/config work."
+                 : "For a port you already forward yourself, for example: ssh -N -L 17878:127.0.0.1:7878 you@mac-studio. Never expose the daemon’s port to a network; it has no authentication.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func chooseKey() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ssh")
+        panel.showsHiddenFiles = true
+        panel.canChooseDirectories = false
+        panel.message = "Choose the private key for this Mac. ModelTorrent stores only its path."
+        if panel.runModal() == .OK, let u = panel.url { identity = u.path }
+    }
+
+    private func test() {
+        if kind == .ssh, let p = target.problem { result = p; return }
+        testing = true
+        result = nil
+        Task {
+            result = await store.testConnection(ssh: kind == .ssh ? target : nil, baseURL: url)
+            testing = false
+        }
+    }
+
+    private func add() {
+        let err = kind == .ssh ? store.addSSHNode(name: name, target: target) : store.addNode(name: name, baseURL: url)
+        if let err { result = err; return }
+        result = "Added."
+        name = ""; host = ""; user = ""; sshPort = ""; identity = ""; remotePort = "7878"; url = ""
     }
 }

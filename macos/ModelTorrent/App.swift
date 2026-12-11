@@ -9,6 +9,9 @@ struct ModelTorrentApp: App {
     init() {
         let store = DaemonStore()
         store.start()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { store.shutdown() }
+        }
         _store = State(initialValue: store)
     }
 
@@ -27,10 +30,19 @@ struct ModelTorrentApp: App {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// Set by the menu bar label, which has SwiftUI's openWindow action.
+    @MainActor static var openMain: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         Notifier.requestAuthorization()
+    }
+
+    /// Opening the app again (Finder, Spotlight, `open`) shows the main window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { Self.openMain?() }
+        return true
     }
 
     // Show banners even while the window is frontmost.
@@ -50,8 +62,13 @@ func showMainWindow(_ openWindow: OpenWindowAction) {
 /// Live readout while data moves, a quiet icon when idle, a dotted icon when unreachable.
 struct MenuBarLabel: View {
     var store: DaemonStore
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        label.onAppear { AppDelegate.openMain = { [openWindow] in showMainWindow(openWindow) } }
+    }
+
+    @ViewBuilder private var label: some View {
         if !store.isOnline {
             Image(systemName: store.connection == .connecting ? "arrow.down.circle" : "arrow.down.circle.dotted")
                 .accessibilityLabel("ModelTorrent: daemon unreachable")

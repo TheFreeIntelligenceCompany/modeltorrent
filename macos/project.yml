@@ -26,6 +26,11 @@ targets:
         LSApplicationCategoryType: public.app-category.utilities
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSAppleEventsUsageDescription: ModelTorrent opens Terminal to run the model you imported into Ollama.
+    entitlements:
+      path: ModelTorrent/ModelTorrent.entitlements
+      properties:
+        com.apple.security.automation.apple-events: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ai.modeltorrent.app

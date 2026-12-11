@@ -27,10 +27,33 @@ struct Torrent: Decodable, Sendable, Equatable, Identifiable {
         case daemonID = "id", name, infohash, magnetUri, outputFolder, stats
     }
 
+    /// Daemons before bdf903f report a magnet's name as the raw `magnet:` URI.
+    /// Fall back to its `dn` parameter, then to the output folder's name.
+    static func displayName(_ raw: String, folder: String) -> String {
+        guard raw.hasPrefix("magnet:") else { return raw }
+        let dn = URLComponents(string: raw)?.queryItems?.first { $0.name == "dn" }?.value
+        if let dn, !dn.isEmpty { return dn }
+        let last = URL(fileURLWithPath: folder).lastPathComponent
+        return last.isEmpty || last == "/" ? raw : last
+    }
+
     var fraction: Double {
         stats.totalBytes == 0 ? 0 : min(1, Double(stats.progressBytes) / Double(stats.totalBytes))
     }
     var phase: Phase { Phase(stats) }
+}
+
+extension Torrent {
+    // In an extension so the memberwise init stays available.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        daemonID = try c.decode(Int.self, forKey: .daemonID)
+        infohash = try c.decode(String.self, forKey: .infohash)
+        magnetUri = try c.decode(String.self, forKey: .magnetUri)
+        outputFolder = try c.decode(String.self, forKey: .outputFolder)
+        stats = try c.decode(TransferStats.self, forKey: .stats)
+        name = Torrent.displayName(try c.decode(String.self, forKey: .name), folder: outputFolder)
+    }
 }
 
 struct TransferStats: Decodable, Sendable, Equatable {

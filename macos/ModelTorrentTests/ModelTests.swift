@@ -61,6 +61,13 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(err.error, "torrent id 7 not found")
     }
 
+    func testMagnetNameFallsBackToDnThenFolder() {
+        let m = "magnet:?xt=urn:btih:cf0e8badfd27dedc8df2fff7c4c2699a7ceb67c5&dn=Qwen4-35B-A3B&tr=udp%3A%2F%2Fx"
+        XCTAssertEqual(Torrent.displayName(m, folder: "/m/other"), "Qwen4-35B-A3B")
+        XCTAssertEqual(Torrent.displayName("magnet:?xt=urn:btih:abc", folder: "/m/GLM-5.3-Flash"), "GLM-5.3-Flash")
+        XCTAssertEqual(Torrent.displayName("Plain", folder: "/m/x"), "Plain")
+    }
+
     func testPhaseMapping() {
         func stats(_ state: TransferState, finished: Bool = false, down: UInt64 = 0, error: String? = nil) -> TransferStats {
             TransferStats(state: state, progressBytes: 0, totalBytes: 10, uploadedBytes: 0, downloadBps: down,

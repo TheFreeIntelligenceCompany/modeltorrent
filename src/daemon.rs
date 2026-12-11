@@ -442,8 +442,9 @@ fn is_openweight_model_dir(dir: &Path) -> bool {
     detect_format(&names) != ModelFormat::Unknown
 }
 
-/// Build the local loopback control API router for the daemon.
-pub fn build_daemon_router(state: DaemonState) -> Router {
+/// Build the local loopback control API router for the daemon. Every route requires a
+/// loopback `Host`, no browser `Origin`, and `Authorization: Bearer <token>` (see `daemon_auth`).
+pub fn build_daemon_router(state: DaemonState, token: String) -> Router {
     Router::new()
         .route("/v1/status", get(handle_status))
         .route("/v1/torrents/add", post(handle_add))
@@ -453,6 +454,10 @@ pub fn build_daemon_router(state: DaemonState) -> Router {
         .route("/v1/torrents/{id}/pause", post(handle_pause))
         .route("/v1/torrents/{id}/resume", post(handle_resume))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(token),
+            crate::daemon_auth::require_auth,
+        ))
 }
 
 /// Start the ModelTorrent daemon (engine + auto-seed + hub heartbeats + control API) until Ctrl-C.
@@ -469,6 +474,7 @@ pub async fn run_daemon(
         .into());
     }
 
+    let token = crate::daemon_auth::server_token()?;
     let state = DaemonState::start(cfg.clone()).await?;
     let listener = tokio::net::TcpListener::bind(cfg.control_addr)
         .await
@@ -529,7 +535,7 @@ pub async fn run_daemon(
         println!("  Press Ctrl+C to stop daemon gracefully.");
     }
 
-    let app = build_daemon_router(state.clone());
+    let app = build_daemon_router(state.clone(), token);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -849,14 +855,32 @@ async fn handle_verify(
 }
 
 /// HTTP client for talking to a locally running `modeltorrent daemon`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonClient {
     base_url: String,
     http: reqwest::Client,
+    /// Explicit token; `None` loads it per request (env or token file), loopback URLs only.
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient").field("base_url", &self.base_url).finish_non_exhaustive()
+    }
 }
 
 impl DaemonClient {
+    /// Client that sends the local daemon token (`MODELTORRENT_DAEMON_TOKEN` or the token file).
     pub fn new(base_url: &str) -> Result<Self> {
+        Self::build(base_url, None)
+    }
+
+    /// Client that sends an explicit token (e.g. a remote node's token over an SSH tunnel).
+    pub fn with_token(base_url: &str, token: String) -> Result<Self> {
+        Self::build(base_url, Some(token))
+    }
+
+    fn build(base_url: &str, token: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("modeltorrent/0.1")
             .connect_timeout(Duration::from_secs(5))
@@ -865,14 +889,30 @@ impl DaemonClient {
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
+            token,
         })
+    }
+
+    fn authed(&self, req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+        let token = match &self.token {
+            Some(t) => t.clone(),
+            None => {
+                if !crate::daemon_auth::is_loopback_url(&self.base_url) {
+                    anyhow::bail!(
+                        "refusing to send the local daemon token to non-loopback URL {}; reach remote daemons through an SSH tunnel to 127.0.0.1",
+                        self.base_url
+                    );
+                }
+                crate::daemon_auth::client_token()?
+            }
+        };
+        Ok(req.bearer_auth(token))
     }
 
     pub async fn status(&self) -> Result<DaemonStatus> {
         let url = format!("{}/v1/status", self.base_url);
         let resp = self
-            .http
-            .get(&url)
+            .authed(self.http.get(&url))?
             .send()
             .await
             .with_context(|| {
@@ -880,18 +920,14 @@ impl DaemonClient {
                     "could not reach ModelTorrent daemon at {} (start it with `modeltorrent daemon start`)",
                     self.base_url
                 )
-            })?
-            .error_for_status()?
-            .json::<DaemonStatus>()
-            .await?;
-        Ok(resp)
+            })?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn add_torrent(&self, req: &DaemonAddRequest) -> Result<DaemonAddResponse> {
         let url = format!("{}/v1/torrents/add", self.base_url);
         let resp = self
-            .http
-            .post(&url)
+            .authed(self.http.post(&url))?
             .json(req)
             .send()
             .await
@@ -901,19 +937,19 @@ impl DaemonClient {
 
     pub async fn pause(&self, id: usize) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/pause", self.base_url);
-        let resp = self.http.post(&url).send().await?;
+        let resp = self.authed(self.http.post(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 
     pub async fn resume(&self, id: usize) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/resume", self.base_url);
-        let resp = self.http.post(&url).send().await?;
+        let resp = self.authed(self.http.post(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 
     pub async fn rescan(&self) -> Result<RescanResponse> {
         let url = format!("{}/v1/torrents/rescan", self.base_url);
-        let resp = self.http.post(&url).send().await?;
+        let resp = self.authed(self.http.post(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 
@@ -926,13 +962,13 @@ impl DaemonClient {
             "{}/v1/torrents/{id}?delete_files={delete_files}",
             self.base_url
         );
-        let resp = self.http.delete(&url).send().await?;
+        let resp = self.authed(self.http.delete(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 
     pub async fn verify_torrent(&self, id: usize) -> Result<DaemonVerifyResponse> {
         let url = format!("{}/v1/torrents/{id}/verify", self.base_url);
-        let resp = self.http.get(&url).send().await?;
+        let resp = self.authed(self.http.get(&url))?.send().await?;
         decode_daemon_json(resp).await
     }
 }
@@ -986,6 +1022,13 @@ async fn decode_daemon_json<T: serde::de::DeserializeOwned>(resp: reqwest::Respo
         return Ok(resp.json::<T>().await?);
     }
     let body = resp.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!(
+            "daemon rejected the request (401): missing or invalid daemon token; clients read it from {} or {}",
+            crate::daemon_auth::token_path().display(),
+            crate::daemon_auth::TOKEN_ENV
+        );
+    }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
         if let Some(msg) = val.get("error").and_then(|e| e.as_str()) {
             anyhow::bail!("daemon error ({}): {msg}", status.as_u16());
@@ -1069,12 +1112,13 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_daemon_router(state.clone());
+        let token = "t".repeat(64);
+        let app = build_daemon_router(state.clone(), token.clone());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        let client = DaemonClient::with_token(&format!("http://{addr}"), token).unwrap();
         let st = client.status().await.unwrap();
         assert_eq!(st.torrent_count, 1);
         let id = st.torrents[0].id;

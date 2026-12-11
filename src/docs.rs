@@ -67,6 +67,10 @@ pub fn build_schema() -> CliSchema {
                 description: "Override the path to config.json.",
             },
             EnvVarSpec {
+                name: "MODELTORRENT_DAEMON_TOKEN",
+                description: "Bearer token for the daemon control API (overrides the daemon.token file next to config.json).",
+            },
+            EnvVarSpec {
                 name: "MODELTORRENT_NON_INTERACTIVE",
                 description: "Disable spinners and interactive progress bars when set.",
             },
@@ -225,7 +229,7 @@ pub fn build_schema() -> CliSchema {
             CommandSpec {
                 name: "daemon",
                 aliases: &[],
-                summary: "Run or control the persistent background daemon (auto-seeds models_dir + loopback control API).",
+                summary: "Run or control the persistent background daemon (auto-seeds models_dir + loopback control API; every request needs the bearer token from daemon.token next to config.json).",
                 mutates_disk: true,
                 network: true,
                 args: vec![

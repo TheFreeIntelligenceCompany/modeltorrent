@@ -1394,6 +1394,10 @@ fn draw_help_modal(f: &mut Frame, p: Palette) {
             "  ssh -f -N -L 7878:127.0.0.1:7878 agent@100.71.40.63 && modeltorrent tui",
             Style::default().fg(p.live),
         )),
+        Line::from(Span::styled(
+            "  (set MODELTORRENT_DAEMON_TOKEN to the remote node's daemon.token first)",
+            Style::default().fg(p.muted),
+        )),
     ];
     let modal = Paragraph::new(text)
         .block(rounded_block(

@@ -10,6 +10,8 @@ use modeltorrent::manifest::{
 };
 use tempfile::tempdir;
 
+const TOKEN: &str = "test-daemon-token-0123456789abcdef0123456789";
+
 /// Full end-to-end test of:
 /// 1. Live Discovery Hub (`hub_router`)
 /// 2. Seeder Daemon auto-seeding an OpenWeight model dropped into `models_dir` and announcing to the Hub
@@ -73,11 +75,11 @@ async fn daemon_auto_seeds_announces_to_hub_and_serves_second_daemon() {
     let seeder_http = tokio::spawn({
         let s = seeder_state.clone();
         async move {
-            let _ = axum::serve(seeder_ctrl_listener, build_daemon_router(s)).await;
+            let _ = axum::serve(seeder_ctrl_listener, build_daemon_router(s, TOKEN.to_string())).await;
         }
     });
 
-    let seeder_client = DaemonClient::new(&format!("http://{seeder_ctrl_addr}")).unwrap();
+    let seeder_client = DaemonClient::with_token(&format!("http://{seeder_ctrl_addr}"), TOKEN.to_string()).unwrap();
     let seeder_status = seeder_client.status().await.unwrap();
     assert_eq!(seeder_status.torrent_count, 1);
     assert_eq!(seeder_status.torrents[0].name, "auto-seeded-qwen-0.5b");
@@ -108,11 +110,11 @@ async fn daemon_auto_seeds_announces_to_hub_and_serves_second_daemon() {
     let leech_http = tokio::spawn({
         let s = leech_state.clone();
         async move {
-            let _ = axum::serve(leech_ctrl_listener, build_daemon_router(s)).await;
+            let _ = axum::serve(leech_ctrl_listener, build_daemon_router(s, TOKEN.to_string())).await;
         }
     });
 
-    let leech_client = DaemonClient::new(&format!("http://{leech_ctrl_addr}")).unwrap();
+    let leech_client = DaemonClient::with_token(&format!("http://{leech_ctrl_addr}"), TOKEN.to_string()).unwrap();
     let added = leech_client
         .add_torrent(&DaemonAddRequest {
             source: "auto-seeded-qwen-0.5b".into(),

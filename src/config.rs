@@ -209,6 +209,7 @@ impl AppConfig {
 pub fn resolve_local_model(models_dir: &Path, name: &str) -> Result<(PathBuf, Option<PathBuf>)> {
     let trimmed = name.trim();
     if trimmed.is_empty()
+        || trimmed == "."
         || trimmed.contains("..")
         || trimmed.contains('/')
         || trimmed.contains('\\')
@@ -338,6 +339,7 @@ mod tests {
         assert_eq!(root, m);
         assert_eq!(weight.unwrap(), m.join("qwen-7b-Q4_K_M.gguf"));
 
+        assert!(resolve_local_model(dir.path(), ".").is_err());
         assert!(resolve_local_model(dir.path(), "../etc").is_err());
         assert!(resolve_local_model(dir.path(), "a/b").is_err());
     }

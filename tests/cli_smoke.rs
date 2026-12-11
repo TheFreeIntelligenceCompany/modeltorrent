@@ -105,6 +105,28 @@ fn cli_search_publish_info_verify_and_self_docs_flow() {
         .success();
     assert!(!lib_model.exists());
 
+    // `rm .` must never delete models_dir itself
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args(["--config", cfg_path.to_str().unwrap(), "rm", "."])
+        .assert()
+        .code(4);
+    assert!(models_lib.exists());
+
+    // Unauthenticated daemon control API must refuse non-loopback bind (exit code 2)
+    Command::cargo_bin("modeltorrent")
+        .unwrap()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "daemon",
+            "start",
+            "--listen",
+            "0.0.0.0:7878",
+        ])
+        .assert()
+        .code(2);
+
     let mcp_cfg_out = Command::cargo_bin("modeltorrent")
         .unwrap()
         .args(["mcp", "config"])

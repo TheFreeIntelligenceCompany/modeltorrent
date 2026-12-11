@@ -378,6 +378,14 @@ pub async fn run_daemon(
     ready_file: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
+    if !cfg.control_addr.ip().is_loopback() {
+        return Err(crate::error::AppError::usage(format!(
+            "refusing to bind unauthenticated daemon control API on non-loopback address {}; use 127.0.0.1 or [::1]",
+            cfg.control_addr
+        ))
+        .into());
+    }
+
     let state = DaemonState::start(cfg.clone()).await?;
     let listener = tokio::net::TcpListener::bind(cfg.control_addr)
         .await

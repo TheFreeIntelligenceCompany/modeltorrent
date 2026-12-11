@@ -1,0 +1,51 @@
+name: ModelTorrent
+options:
+  bundleIdPrefix: ai.modeltorrent        # TBD: real reverse-DNS prefix
+  deploymentTarget:
+    macOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_IDENTITY: "-"              # ad-hoc for local builds; Developer ID for release
+    CODE_SIGN_STYLE: Manual
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  ModelTorrent:
+    type: application
+    platform: macOS
+    sources: [ModelTorrent]
+    info:
+      path: ModelTorrent/Info.plist
+      properties:
+        CFBundleDisplayName: ModelTorrent
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSUIElement: true                # menu bar app; Dock icon only while the window is open
+        LSApplicationCategoryType: public.app-category.utilities
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.modeltorrent.app
+        GENERATE_INFOPLIST_FILE: NO
+  ModelTorrentTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [ModelTorrentTests]
+    dependencies:
+      - target: ModelTorrent
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: $(TEST_HOST)
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/ModelTorrent.app/Contents/MacOS/ModelTorrent
+schemes:
+  ModelTorrent:
+    build:
+      targets:
+        ModelTorrent: all
+        ModelTorrentTests: [test]
+    test:
+      targets: [ModelTorrentTests]

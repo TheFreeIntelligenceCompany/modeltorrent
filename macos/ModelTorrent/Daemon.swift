@@ -1,0 +1,157 @@
+import Foundation
+
+/// HTTP client for the daemon's loopback JSON API. No auth exists on the daemon side.
+struct DaemonClient: Sendable {
+    let baseURL: URL
+
+    enum Failure: LocalizedError {
+        case http(Int, String?)
+        case notDaemon
+
+        var errorDescription: String? {
+            switch self {
+            case .http(let code, let msg): msg ?? "The daemon answered HTTP \(code)."
+            case .notDaemon: "Another program is answering on this port. It is not the ModelTorrent daemon."
+            }
+        }
+    }
+
+    /// Short timeout for status and control calls so a hung daemon shows up quickly.
+    private static let fast: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 3
+        c.timeoutIntervalForResource = 10
+        return URLSession(configuration: c)
+    }()
+
+    /// Verify hashes the whole model before answering; that can take minutes.
+    private static let slow: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 3600
+        c.timeoutIntervalForResource = 3600
+        return URLSession(configuration: c)
+    }()
+
+    func status() async throws -> DaemonStatus {
+        let data = try await send("v1/status")
+        guard let s = try? JSONDecoder.daemon.decode(DaemonStatus.self, from: data), s.ok else {
+            throw Failure.notDaemon
+        }
+        return s
+    }
+
+    func add(source: String) async throws -> Torrent {
+        let body = try JSONEncoder().encode(AddRequest(source: source))
+        let data = try await send("v1/torrents/add", method: "POST", body: body)
+        return try JSONDecoder.daemon.decode(AddResponse.self, from: data).torrent
+    }
+
+    func pause(_ id: Int) async throws { _ = try await send("v1/torrents/\(id)/pause", method: "POST") }
+    func resume(_ id: Int) async throws { _ = try await send("v1/torrents/\(id)/resume", method: "POST") }
+
+    func remove(_ id: Int, deleteFiles: Bool) async throws {
+        _ = try await send("v1/torrents/\(id)", method: "DELETE",
+                           query: [URLQueryItem(name: "delete_files", value: deleteFiles ? "true" : "false")])
+    }
+
+    func verify(_ id: Int) async throws -> VerifyResponse {
+        let data = try await send("v1/torrents/\(id)/verify", session: Self.slow)
+        return try JSONDecoder.daemon.decode(VerifyResponse.self, from: data)
+    }
+
+    private func send(_ path: String, method: String = "GET", body: Data? = nil,
+                      query: [URLQueryItem] = [], session: URLSession = fast) async throws -> Data {
+        var url = baseURL.appending(path: path)
+        if !query.isEmpty { url.append(queryItems: query) }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        guard (200..<300).contains(code) else {
+            throw Failure.http(code, try? JSONDecoder().decode(ErrorBody.self, from: data).error)
+        }
+        return data
+    }
+}
+
+/// Where the daemon is and how to start it on this Mac.
+enum LocalDaemon {
+    static let defaultPort = 7878
+
+    /// `~/Library/Application Support/modeltorrent/config.json` (Rust: `dirs::config_dir()`).
+    static var configURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support/modeltorrent/config.json")
+    }
+
+    static var logURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/ModelTorrent/daemon.log")
+    }
+
+    /// `daemon_port` from the config file, else 7878.
+    static func port(configAt url: URL = configURL) -> Int {
+        struct Config: Decodable { var daemonPort: Int? }
+        guard let data = try? Data(contentsOf: url),
+              let port = try? JSONDecoder.daemon.decode(Config.self, from: data).daemonPort,
+              (1...65535).contains(port) else { return defaultPort }
+        return port
+    }
+
+    /// App bundle helper first, then cargo and Homebrew installs. A GUI app has no shell PATH.
+    static func binary() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            Bundle.main.bundleURL.appending(path: "Contents/Helpers/modeltorrent"),
+            home.appending(path: ".cargo/bin/modeltorrent"),
+            URL(filePath: "/opt/homebrew/bin/modeltorrent"),
+        ].first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    /// Runs `modeltorrent daemon start` in its own session so it outlives the app.
+    /// Output goes to `logURL`. Returns the child's pid.
+    static func start(_ binary: URL) throws -> pid_t {
+        try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, fd, 1)
+        posix_spawn_file_actions_adddup2(&actions, fd, 2)
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+
+        let args = [binary.path, "daemon", "start"]
+        let argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, binary.path, &actions, &attr, argv, environ)
+        guard rc == 0 else { throw POSIXError(.init(rawValue: rc) ?? .EIO) }
+        return pid
+    }
+
+    /// True while `pid` exists. Also reaps it if it already exited.
+    static func isRunning(_ pid: pid_t) -> Bool {
+        var status: Int32 = 0
+        if waitpid(pid, &status, WNOHANG) == pid { return false }
+        return kill(pid, 0) == 0
+    }
+
+    /// Last lines of the daemon log, for start failures.
+    static func logTail(lines: Int = 6) -> String? {
+        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return nil }
+        let tail = text.split(separator: "\n").suffix(lines).joined(separator: "\n")
+        return tail.isEmpty ? nil : tail
+    }
+}

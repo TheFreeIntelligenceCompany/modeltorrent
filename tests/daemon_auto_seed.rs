@@ -143,8 +143,8 @@ async fn daemon_auto_seeds_announces_to_hub_and_serves_second_daemon() {
     }
 
     // Pause/resume smoke check on the leecher daemon.
-    leech_client.pause(0).await.unwrap();
-    leech_client.resume(0).await.unwrap();
+    leech_client.pause(0, None).await.unwrap();
+    leech_client.resume(0, None).await.unwrap();
 
     leech_http.abort();
     seeder_http.abort();

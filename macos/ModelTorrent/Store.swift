@@ -42,6 +42,9 @@ final class DaemonStore {
 
     private(set) var status: DaemonStatus?
     private(set) var connection: Connection = .connecting
+    /// Offline because something answered but refused us (bad token, 403, not the daemon),
+    /// as opposed to nothing listening. Starting another daemon would not help then.
+    private(set) var refused = false
     private(set) var history: [Sample] = []
     static let historyLength = 120
 
@@ -143,26 +146,23 @@ final class DaemonStore {
 
     func refresh() async {
         let node = self.node
-        let url: URL
         if let ssh = node.ssh {
             if tunnel.state == .idle { tunnel.start(ssh) }
-            guard let u = tunnel.baseURL else {
+            if tunnel.baseURL == nil {
                 failures += 1
                 if case .failed(let why) = tunnel.state { connection = .offline(why) }
                 return
             }
-            url = u
-        } else if let u = URL(string: node.baseURL) {
-            url = u
-        } else {
+        } else if URL(string: node.baseURL) == nil {
             connection = .offline("“\(node.baseURL)” is not a valid URL.")
             return
         }
         do {
-            let s = try await DaemonClient(baseURL: url).status()
+            let s = try await call { try await $0.status() }
             guard node.id == selectedNodeID else { return }   // node switched mid-request
             apply(s)
             if node.ssh != nil { tunnel.markConnected() }
+            refused = false
             connection = .online
             failures = 0
         } catch is CancellationError {
@@ -170,6 +170,7 @@ final class DaemonStore {
         } catch {
             guard node.id == selectedNodeID else { return }
             failures += 1
+            refused = error is DaemonClient.Failure || error is LocalDaemon.TokenError
             if node.ssh != nil, case .failed(let why) = tunnel.state {
                 connection = .offline(why)
             } else if node.ssh != nil, tunnel.state == .connecting, failures < 4 {
@@ -209,6 +210,8 @@ final class DaemonStore {
         rowError = [:]
         weights = [:]
         rowInfo = [:]
+        token = nil
+        tokenLoaded = false
         failures = 0
         tunnel.stop()
         if let ssh = node.ssh { tunnel.start(ssh) }
@@ -240,17 +243,18 @@ final class DaemonStore {
     func testConnection(ssh: SSHTarget?, baseURL: String) async -> String {
         guard let ssh else {
             guard let u = URL(string: baseURL) else { return "Not a valid URL." }
-            do { let s = try await DaemonClient(baseURL: u).status(); return "Connected: \(s.torrentCount) torrents, up \(Fmt.uptime(s.uptimeSecs))." }
+            do { let s = try await DaemonClient(baseURL: u, token: nil).status(); return "Connected: \(s.torrentCount) torrent(s), up \(Fmt.uptime(s.uptimeSecs))." }
             catch { return "Failed: \(error.localizedDescription)" }
         }
         let t = Tunnel()
         t.start(ssh)
         defer { t.stop() }
+        let remoteToken = await RemoteDaemon.token(ssh)
         var last = "Timed out after 15 seconds."
         for _ in 0..<15 {
             if case .failed(let why) = t.state { return "Failed: \(why)" }
-            if let u = t.baseURL, let s = try? await DaemonClient(baseURL: u).status() {
-                return "Connected: \(s.torrentCount) torrents, up \(Fmt.uptime(s.uptimeSecs))."
+            if let u = t.baseURL, let s = try? await DaemonClient(baseURL: u, token: remoteToken).status() {
+                return "Connected: \(s.torrentCount) torrent(s), up \(Fmt.uptime(s.uptimeSecs))."
             }
             last = t.state == .connecting ? "The tunnel opened, but no daemon answered on port \(ssh.remotePort)." : last
             try? await Task.sleep(for: .seconds(1))
@@ -270,7 +274,31 @@ final class DaemonStore {
 
     // MARK: Actions
 
-    private var client: DaemonClient? { URL(string: node.baseURL).map(DaemonClient.init) }
+    /// Bearer token for the selected node, in memory only. Read once per connection, again after a 401.
+    private var token: String?
+    private var tokenLoaded = false
+
+    private var baseURL: URL? { node.ssh != nil ? tunnel.baseURL : URL(string: node.baseURL) }
+
+    private func loadToken(_ node: Node) async throws {
+        if node.isLocal { token = try LocalDaemon.readToken() }
+        else if let ssh = node.ssh { token = await RemoteDaemon.token(ssh) }
+        else { token = nil }   // direct URL: no token source; a 401 explains itself
+        tokenLoaded = true
+    }
+
+    /// Runs a daemon call with the token; on 401 re-reads the token and retries once.
+    private func call<T>(_ op: (DaemonClient) async throws -> T) async throws -> T {
+        guard let url = baseURL else { throw DaemonClient.Failure.http(-1, "Not connected to \(node.name).") }
+        let node = self.node
+        if !tokenLoaded { try await loadToken(node) }
+        do {
+            return try await op(DaemonClient(baseURL: url, token: token))
+        } catch DaemonClient.Failure.unauthorized {
+            try await loadToken(node)
+            return try await op(DaemonClient(baseURL: url, token: token))
+        }
+    }
 
     /// The daemon's id changes across restarts, so always read it from the latest status.
     private func currentID(_ infohash: String) -> Int? {
@@ -278,9 +306,10 @@ final class DaemonStore {
     }
 
     func togglePause(_ t: Torrent) async {
-        guard let client, let id = currentID(t.infohash) else { return }
+        guard let id = currentID(t.infohash) else { return }
         await run(t.infohash) {
-            if t.stats.state == .paused { try await client.resume(id) } else { try await client.pause(id) }
+            if t.stats.state == .paused { try await self.call { try await $0.resume(id) } }
+            else { try await self.call { try await $0.pause(id) } }
         }
     }
 
@@ -291,15 +320,15 @@ final class DaemonStore {
     }
 
     func remove(_ t: Torrent, deleteFiles: Bool) async {
-        guard let client, let id = currentID(t.infohash) else { return }
-        await run(t.infohash) { try await client.remove(id, deleteFiles: deleteFiles) }
+        guard let id = currentID(t.infohash) else { return }
+        await run(t.infohash) { try await self.call { try await $0.remove(id, deleteFiles: deleteFiles) } }
     }
 
     func verify(_ t: Torrent, notify: Bool = false) async {
-        guard let client, let id = currentID(t.infohash) else { return }
+        guard let id = currentID(t.infohash) else { return }
         verifyBadge[t.infohash] = .running
         do {
-            let r = try await client.verify(id)
+            let r = try await call { try await $0.verify(id) }
             verifyBadge[t.infohash] = r.verified ? .passed : .failed(r.report.problems)
             if notify {
                 Notifier.post(id: t.infohash,
@@ -314,9 +343,9 @@ final class DaemonStore {
     /// Source is a magnet, a .torrent URL or path, or a catalog / hub model id.
     func add(_ source: String) async {
         let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty, let client else { return }
+        guard !s.isEmpty else { return }
         do {
-            let t = try await client.add(source: s)
+            let t = try await call { try await $0.add(source: s) }
             notice = "Added \(t.name)"
             await refresh()
         } catch {

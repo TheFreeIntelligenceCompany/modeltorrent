@@ -146,6 +146,8 @@ struct DaemonDownView: View {
             if store.connection == .connecting {
                 ProgressView().controlSize(compact ? .small : .regular)
                 Text("Connecting to \(store.node.name)…").foregroundStyle(.secondary)
+            } else if store.refused {
+                refused
             } else if store.node.isLocal {
                 local
             } else {
@@ -185,6 +187,18 @@ struct DaemonDownView: View {
             Text(err).font(.caption.monospaced()).foregroundStyle(.red)
                 .lineLimit(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    /// Something answered on the port but refused us; starting a daemon would not help.
+    @ViewBuilder private var refused: some View {
+        Image(systemName: "lock.trianglebadge.exclamationmark")
+            .font(.system(size: compact ? 28 : 44, weight: .light)).foregroundStyle(.secondary)
+        Text("\(store.node.name) refused the connection").font(compact ? .headline : .title3.weight(.semibold))
+        if let reason { Text(reason).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
+        Text(store.node.isLocal
+             ? "The daemon is running. ModelTorrent reads its token from \(LocalDaemon.tokenURL.path) and retries every few seconds."
+             : "The daemon answered but rejected the request. ModelTorrent reads its token over SSH and retries every few seconds.")
+            .font(.caption).foregroundStyle(.tertiary)
     }
 
     @ViewBuilder private var remote: some View {

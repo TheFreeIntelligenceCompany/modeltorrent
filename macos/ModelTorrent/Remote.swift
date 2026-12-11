@@ -147,6 +147,29 @@ final class Tunnel {
 }
 
 enum RemoteDaemon {
+    /// Remote command that prints the daemon token: macOS location first, then Linux.
+    static let catTokenCommand =
+        #"cat "$HOME/Library/Application Support/modeltorrent/daemon.token" 2>/dev/null || cat "$HOME/.config/modeltorrent/daemon.token" 2>/dev/null"#
+
+    /// Reads the remote token over ssh with the node's identity. nil if none (daemon without auth) or ssh failed.
+    static func token(_ target: SSHTarget) async -> String? {
+        await withCheckedContinuation { cont in
+            let p = Process()
+            p.executableURL = URL(filePath: "/usr/bin/ssh")
+            p.arguments = target.commonArguments + [target.destination, catTokenCommand]
+            p.standardInput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            let out = Pipe()
+            p.standardOutput = out
+            p.terminationHandler = { proc in
+                let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                cont.resume(returning: proc.terminationStatus == 0 && !text.isEmpty ? text : nil)
+            }
+            do { try p.run() } catch { cont.resume(returning: nil) }
+        }
+    }
+
     /// Runs the detached start command over ssh and returns ssh's error text, if any.
     static func start(_ target: SSHTarget) async -> String? {
         await withCheckedContinuation { cont in

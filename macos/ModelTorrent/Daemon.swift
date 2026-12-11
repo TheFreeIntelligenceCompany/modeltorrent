@@ -3,15 +3,21 @@ import Foundation
 /// HTTP client for the daemon's loopback JSON API. No auth exists on the daemon side.
 struct DaemonClient: Sendable {
     let baseURL: URL
+    /// Bearer token for daemons that require one. Kept in memory only; never logged or stored.
+    var token: String? = nil
 
     enum Failure: LocalizedError {
         case http(Int, String?)
         case notDaemon
+        case unauthorized(String?)
+        case forbidden(String?)
 
         var errorDescription: String? {
             switch self {
             case .http(let code, let msg): msg ?? "The daemon answered HTTP \(code)."
             case .notDaemon: "Another program is answering on this port. It is not the ModelTorrent daemon."
+            case .unauthorized(let msg): "Token rejected" + (msg.map { ": \($0)" } ?? ".")
+            case .forbidden(let msg): "The daemon refused the request (403)" + (msg.map { ": \($0)" } ?? ".")
             }
         }
     }
@@ -65,6 +71,8 @@ struct DaemonClient: Sendable {
         if !query.isEmpty { url.append(queryItems: query) }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        // URLSession sends no Origin header; the daemon rejects requests that carry one.
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -72,7 +80,10 @@ struct DaemonClient: Sendable {
         let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(code) else {
-            throw Failure.http(code, try? JSONDecoder().decode(ErrorBody.self, from: data).error)
+            let msg = try? JSONDecoder().decode(ErrorBody.self, from: data).error
+            if code == 401 { throw Failure.unauthorized(msg) }
+            if code == 403 { throw Failure.forbidden(msg) }
+            throw Failure.http(code, msg)
         }
         return data
     }
@@ -83,9 +94,30 @@ enum LocalDaemon {
     static let defaultPort = 7878
 
     /// `~/Library/Application Support/modeltorrent/config.json` (Rust: `dirs::config_dir()`).
+    /// `MODELTORRENT_CONFIG` overrides it, as in the CLI (only visible when launched from a shell).
     static var configURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let env = ProcessInfo.processInfo.environment["MODELTORRENT_CONFIG"], !env.isEmpty { return URL(filePath: env) }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appending(path: "Library/Application Support/modeltorrent/config.json")
+    }
+
+    /// `daemon.token` (mode 0600) next to config.json, written by daemons that require auth.
+    static var tokenURL: URL { configURL.deletingLastPathComponent().appending(path: "daemon.token") }
+
+    enum TokenError: LocalizedError {
+        case unreadable(String)
+        var errorDescription: String? {
+            if case .unreadable(let path) = self { return "Can’t read daemon token at \(path)" }
+            return nil
+        }
+    }
+
+    /// nil when there is no token file (daemons without auth). Throws when it exists but can't be read.
+    static func readToken(at url: URL = tokenURL) throws -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { throw TokenError.unreadable(url.path) }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
     }
 
     static var logURL: URL {

@@ -151,4 +151,18 @@ final class ModelTests: XCTestCase {
         // shell: '/opt/homebrew/bin/ollama' 'run' 'o'\''k"x'  then AppleScript-escaped: \ and \"
         XCTAssertTrue(script.contains(#"do script "'/opt/homebrew/bin/ollama' 'run' 'o'\\''k\"x'""#), script)
     }
+
+    func testTokenReading() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let f = dir.appending(path: "daemon.token")
+        XCTAssertNil(try LocalDaemon.readToken(at: f), "no file: daemon without auth, send no header")
+        try Data("abc123\n".utf8).write(to: f)
+        XCTAssertEqual(try LocalDaemon.readToken(at: f), "abc123")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: f.path)
+        if getuid() != 0 { XCTAssertThrowsError(try LocalDaemon.readToken(at: f)) }
+        XCTAssertTrue(RemoteDaemon.catTokenCommand.contains("Library/Application Support/modeltorrent/daemon.token"))
+        XCTAssertTrue(RemoteDaemon.catTokenCommand.contains(".config/modeltorrent/daemon.token"))
+    }
 }

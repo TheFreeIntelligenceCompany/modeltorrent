@@ -76,7 +76,7 @@ private struct NodeSwitcher: View {
             Button("Manage Nodes…", action: manage)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: store.node.isLocal ? "laptopcomputer" : "server.rack")
+                Image(systemName: store.node.isLocal ? "laptopcomputer" : store.node.ssh != nil ? "lock.shield" : "server.rack")
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(store.node.name).font(.callout.weight(.medium)).lineLimit(1)
@@ -108,7 +108,7 @@ private struct NodeSwitcher: View {
         switch store.connection {
         case .online: store.status.map { "Running · up \(Fmt.uptime($0.uptimeSecs))" } ?? "Running"
         case .connecting: "Connecting…"
-        case .offline: "Not reachable"
+        case .offline: store.refused ? "Refused connection" : "Not reachable"
         }
     }
 }

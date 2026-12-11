@@ -30,17 +30,19 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ai.modeltorrent.app
         GENERATE_INFOPLIST_FILE: NO
+  # Host-less logic tests: the non-UI sources are compiled into the bundle so it runs under
+  # plain `xcrun xctest` over SSH, where testmanagerd (and so an app-hosted test) is unavailable.
   ModelTorrentTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [ModelTorrentTests]
-    dependencies:
-      - target: ModelTorrent
+    sources:
+      - ModelTorrentTests
+      - ModelTorrent/Models.swift
+      - ModelTorrent/Daemon.swift
+      - ModelTorrent/Store.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        BUNDLE_LOADER: $(TEST_HOST)
-        TEST_HOST: $(BUILT_PRODUCTS_DIR)/ModelTorrent.app/Contents/MacOS/ModelTorrent
 schemes:
   ModelTorrent:
     build:

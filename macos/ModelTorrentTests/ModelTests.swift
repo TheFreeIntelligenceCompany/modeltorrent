@@ -1,5 +1,5 @@
 import XCTest
-@testable import ModelTorrent
+
 
 /// JSON shapes from docs/macos-app/integration-spike.md (hand-written from the Rust structs,
 /// not captured from a running daemon).

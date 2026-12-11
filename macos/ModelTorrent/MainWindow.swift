@@ -306,15 +306,27 @@ private struct TorrentActions: View {
             Button("Open with Ollama" + suffix) {}.disabled(true)
             Button("Open with LM Studio" + suffix) {}.disabled(true)
         } else {
+            // Always list these; when they can't run, show them disabled with the reason.
+            let noFile = w == nil ? " (looking for model file…)" : " (no model file on this Mac)"
             if let gguf = w?.gguf {
                 Button("Copy llama-cli Command") { copy(DaemonStore.llamaCommand(gguf)) }
-                if Integrations.ollama != nil {
-                    Button("Open with Ollama…", action: onOllama)
-                }
+            } else {
+                Button("Copy llama-cli Command" + noFile) {}.disabled(true)
             }
-            if (w?.gguf != nil && (Integrations.lms != nil || Integrations.lmStudioApp != nil))
-                || (w?.hasSafetensors == true && Integrations.lmStudioApp != nil) {
+            if Integrations.ollama == nil {
+                Button("Open with Ollama (Ollama not installed)") {}.disabled(true)
+            } else if w?.gguf != nil {
+                Button("Open with Ollama…", action: onOllama)
+            } else {
+                Button("Open with Ollama" + (w?.hasSafetensors == true ? " (needs a .gguf)" : noFile)) {}.disabled(true)
+            }
+            if Integrations.lms == nil && Integrations.lmStudioApp == nil {
+                Button("Open with LM Studio (LM Studio not installed)") {}.disabled(true)
+            } else if (w?.gguf != nil && (Integrations.lms != nil || Integrations.lmStudioApp != nil))
+                        || (w?.hasSafetensors == true && Integrations.lmStudioApp != nil) {
                 Button("Open with LM Studio") { Task { await store.openWithLMStudio(torrent) } }
+            } else {
+                Button("Open with LM Studio" + noFile) {}.disabled(true)
             }
         }
         Button("Copy Magnet Link") { copy(torrent.magnetUri) }

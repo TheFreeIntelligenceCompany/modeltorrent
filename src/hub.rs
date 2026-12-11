@@ -154,15 +154,48 @@ impl HubRecord {
     }
 }
 
+/// One approved model in a curated hub's allowlist file (a JSON array of these).
+/// In curated mode every listed field comes from here, never from the announcer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AllowedModel {
+    pub id: String,
+    pub name: String,
+    pub family: String,
+    pub parameters: String,
+    pub format: String,
+    pub quantization: String,
+    pub license: String,
+    pub size_bytes: u64,
+    pub infohash: String,
+}
+
 /// Shared in-memory state for the OpenWeight Discovery Hub.
 #[derive(Debug, Default, Clone)]
 pub struct HubState {
     records: Arc<RwLock<HashMap<String, HubRecord>>>,
+    /// Curated mode: approved models keyed by lowercase infohash. `None` = open hub.
+    allowlist: Option<Arc<HashMap<String, AllowedModel>>>,
 }
 
 impl HubState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A curated hub that accepts announcements only for these infohashes.
+    pub fn curated(models: Vec<AllowedModel>) -> Result<Self> {
+        let mut map = HashMap::new();
+        for m in models {
+            let ih = m.infohash.trim().to_ascii_lowercase();
+            anyhow::ensure!(
+                ih.len() == 40 && ih.bytes().all(|b| b.is_ascii_hexdigit()),
+                "allowlist entry '{}' has an invalid infohash (need 40 hex characters)",
+                m.id
+            );
+            anyhow::ensure!(!m.id.trim().is_empty() && !m.license.trim().is_empty(), "allowlist entry for {ih} needs an id and a license");
+            anyhow::ensure!(map.insert(ih.clone(), AllowedModel { infohash: ih.clone(), ..m }).is_none(), "duplicate infohash {ih} in allowlist");
+        }
+        Ok(Self { records: Default::default(), allowlist: Some(Arc::new(map)) })
     }
 
     fn prune_all(map: &mut HashMap<String, HubRecord>, now: Instant) {
@@ -198,8 +231,18 @@ pub fn build_hub_router(state: HubState) -> Router {
 pub async fn serve_hub(
     listen_addr: SocketAddr,
     ready_file: Option<&std::path::Path>,
+    allowlist: Option<&std::path::Path>,
     as_json: bool,
 ) -> Result<()> {
+    let state = match allowlist {
+        Some(path) => {
+            let raw = std::fs::read(path).with_context(|| format!("failed to read allowlist {}", path.display()))?;
+            let models: Vec<AllowedModel> = serde_json::from_slice(&raw).with_context(|| format!("allowlist {} is not a JSON array of models", path.display()))?;
+            HubState::curated(models)?
+        }
+        None => HubState::new(),
+    };
+    let curated = state.allowlist.as_ref().map(|a| a.len());
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .with_context(|| format!("failed to bind discovery hub on {listen_addr}"))?;
@@ -210,6 +253,7 @@ pub async fn serve_hub(
         "service": "modeltorrent-hub",
         "listen_addr": bound_addr.to_string(),
         "listen_port": bound_addr.port(),
+        "curated_models": curated,
     });
     if let Some(rf) = ready_file {
         crate::config::atomic_write_bytes(rf, serde_json::to_string_pretty(&payload)?.as_bytes())?;
@@ -222,9 +266,12 @@ pub async fn serve_hub(
         println!("  Search   : GET  http://{bound_addr}/v1/models?q=...");
         println!("  Announce : POST http://{bound_addr}/v1/announce");
         println!("  Catalog  : GET  http://{bound_addr}/v1/catalog.json");
+        if let Some(n) = curated {
+            println!("  Curated  : accepting announcements for {n} approved model(s) only");
+        }
     }
 
-    let app = build_hub_router(HubState::new());
+    let app = build_hub_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -297,8 +344,49 @@ async fn handle_announce(
         .or_else(|| req.peer_addr.clone())
         .unwrap_or_else(|| format!("anon-{}", req.infohash));
 
+    // Curated mode: only approved infohashes, and the listing comes from the allowlist
+    // (canonical magnet, no announcer-supplied .torrent), so a seeder can add itself but
+    // cannot rename, relicense or swap the files behind an approved model.
+    let approved = match &state.allowlist {
+        None => None,
+        Some(list) => match list.get(&req.infohash.trim().to_ascii_lowercase()) {
+            Some(m) => Some(m.clone()),
+            None => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "this hub lists approved models only; this infohash is not approved" })),
+                ))
+            }
+        },
+    };
+
     let mut map = state.records.write().unwrap();
     HubState::prune_all(&mut map, now);
+
+    if let Some(m) = approved {
+        let rec = map.entry(m.id.to_ascii_lowercase()).or_insert_with(|| HubRecord {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            family: m.family.clone(),
+            parameters: m.parameters.clone(),
+            format: m.format.clone(),
+            quantization: m.quantization.clone(),
+            license: m.license.clone(),
+            size_bytes: m.size_bytes,
+            infohash: m.infohash.clone(),
+            magnet: format!("magnet:?xt=urn:btih:{}", m.infohash),
+            torrent_b64: None,
+            seeders: HashMap::new(),
+        });
+        rec.seeders.insert(seeder_key, LiveSeeder { peer_addr: req.peer_addr, expires_at });
+        return Ok(Json(AnnounceResponse {
+            ok: true,
+            id: rec.id.clone(),
+            infohash: rec.infohash.clone(),
+            active_seeders: rec.seeders.len(),
+            ttl_secs,
+        }));
+    }
 
     let key = req.id.to_ascii_lowercase();
     let rec = map.entry(key).or_insert_with(|| HubRecord {
@@ -579,5 +667,67 @@ mod tests {
         assert_eq!(single.seeders, 2);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn curated_hub_rejects_unapproved_and_keeps_canonical_listing() {
+        let ih = "0123456789abcdef0123456789abcdef01234567";
+        let state = HubState::curated(vec![AllowedModel {
+            id: "qwen-0.5b".into(),
+            name: "Qwen 0.5B".into(),
+            family: "qwen".into(),
+            parameters: "0.5B".into(),
+            format: "gguf".into(),
+            quantization: "Q4_K_M".into(),
+            license: "Apache-2.0".into(),
+            size_bytes: 1,
+            infohash: ih.to_ascii_uppercase(),
+        }])
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_hub_router(state)).await;
+        });
+        let client = HubClient::new(&format!("http://{addr}")).unwrap();
+
+        let forged = AnnounceRequest {
+            id: "renamed".into(),
+            name: "Totally Different".into(),
+            family: "x".into(),
+            parameters: "1B".into(),
+            format: "gguf".into(),
+            quantization: "Q8_0".into(),
+            license: "MIT".into(),
+            size_bytes: 9,
+            infohash: ih.into(),
+            magnet: format!("magnet:?xt=urn:btih:{ih}&tr=http://evil.example/announce"),
+            peer_addr: Some("10.0.0.1:6881".into()),
+            seeder_id: Some("node-1".into()),
+            torrent_b64: Some("ZXZpbA==".into()),
+            ttl_secs: Some(60),
+        };
+        assert_eq!(client.announce(&forged).await.unwrap().id, "qwen-0.5b");
+        let got = client.get_model("qwen-0.5b").await.unwrap().unwrap();
+        assert_eq!(got.name, "Qwen 0.5B");
+        assert_eq!(got.license, "Apache-2.0");
+        assert_eq!(got.magnet, format!("magnet:?xt=urn:btih:{ih}"));
+        assert!(got.torrent_b64.is_none());
+        assert!(client.get_model("renamed").await.unwrap().is_none());
+
+        let mut other = forged.clone();
+        other.infohash = "f".repeat(40);
+        other.magnet = format!("magnet:?xt=urn:btih:{}", "f".repeat(40));
+        assert!(client.announce(&other).await.is_err());
+
+        assert!(HubState::curated(vec![AllowedModel { infohash: "nothex".into(), ..got_allowed() }]).is_err());
+        server.abort();
+    }
+
+    fn got_allowed() -> AllowedModel {
+        AllowedModel {
+            id: "a".into(), name: "a".into(), family: "a".into(), parameters: "1B".into(), format: "gguf".into(),
+            quantization: "Q4".into(), license: "MIT".into(), size_bytes: 1, infohash: "a".repeat(40),
+        }
     }
 }

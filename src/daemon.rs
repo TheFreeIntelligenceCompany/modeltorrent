@@ -574,6 +574,15 @@ async fn handle_add(
     let mut infohash = String::new();
     let mut magnet_uri = req.source.clone();
 
+    if req.source.starts_with("magnet:") {
+        if let Err(msg) = validate_magnet_uri(&req.source) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            ));
+        }
+    }
+
     let hub_url = req.hub_url.clone().or_else(|| state.cfg.hub_url.clone());
     let local_path = Path::new(&req.source);
     let is_direct = req.source.starts_with("magnet:")
@@ -886,50 +895,26 @@ impl DaemonClient {
             .json(req)
             .send()
             .await
-            .with_context(|| format!("failed to add torrent on daemon {}", self.base_url))?
-            .error_for_status()?
-            .json::<DaemonAddResponse>()
-            .await?;
-        Ok(resp)
+            .with_context(|| format!("failed to add torrent on daemon {}", self.base_url))?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn pause(&self, id: usize) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/pause", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
-            .await?;
-        Ok(resp)
+        let resp = self.http.post(&url).send().await?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn resume(&self, id: usize) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/resume", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
-            .await?;
-        Ok(resp)
+        let resp = self.http.post(&url).send().await?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn rescan(&self) -> Result<RescanResponse> {
         let url = format!("{}/v1/torrents/rescan", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<RescanResponse>()
-            .await?;
-        Ok(resp)
+        let resp = self.http.post(&url).send().await?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn delete_torrent(
@@ -941,34 +926,96 @@ impl DaemonClient {
             "{}/v1/torrents/{id}?delete_files={delete_files}",
             self.base_url
         );
-        let resp = self
-            .http
-            .delete(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<DaemonDeleteResponse>()
-            .await?;
-        Ok(resp)
+        let resp = self.http.delete(&url).send().await?;
+        decode_daemon_json(resp).await
     }
 
     pub async fn verify_torrent(&self, id: usize) -> Result<DaemonVerifyResponse> {
         let url = format!("{}/v1/torrents/{id}/verify", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<DaemonVerifyResponse>()
-            .await?;
-        Ok(resp)
+        let resp = self.http.get(&url).send().await?;
+        decode_daemon_json(resp).await
     }
+}
+
+/// Validate that a `magnet:` URI carries at least one well-formed BitTorrent v1 (`urn:btih:`)
+/// or v2 (`urn:btmh:1220...`) infohash before handing it to `librqbit`.
+pub fn validate_magnet_uri(uri: &str) -> std::result::Result<(), String> {
+    let Some(query) = uri.strip_prefix("magnet:?") else {
+        return Err("invalid magnet URI: must start with `magnet:?`".into());
+    };
+    let mut found_xt = false;
+    for pair in query.split('&') {
+        let Some(val) = pair.strip_prefix("xt=") else {
+            continue;
+        };
+        if let Some(hash) = val.strip_prefix("urn:btih:") {
+            let is_hex = hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            let is_base32 = hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|b| matches!(b.to_ascii_uppercase(), b'A'..=b'Z' | b'2'..=b'7'));
+            if is_hex || is_base32 {
+                found_xt = true;
+            } else {
+                return Err(format!(
+                    "invalid magnet infohash `{hash}`: BitTorrent v1 `urn:btih:` must be 40 hex chars or 32 base32 chars"
+                ));
+            }
+        } else if let Some(hash) = val.strip_prefix("urn:btmh:") {
+            let is_v2 = hash.len() == 68
+                && hash.starts_with("1220")
+                && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if is_v2 {
+                found_xt = true;
+            } else {
+                return Err(format!(
+                    "invalid magnet infohash `{hash}`: BitTorrent v2 `urn:btmh:` must be `1220` followed by 64 hex chars"
+                ));
+            }
+        }
+    }
+    if !found_xt {
+        return Err("invalid magnet URI: missing `xt=urn:btih:<hash>` or `xt=urn:btmh:1220<hash>`".into());
+    }
+    Ok(())
+}
+
+async fn decode_daemon_json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json::<T>().await?);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(msg) = val.get("error").and_then(|e| e.as_str()) {
+            anyhow::bail!("daemon error ({}): {msg}", status.as_u16());
+        }
+    }
+    anyhow::bail!("daemon HTTP {} error: {}", status.as_u16(), body.trim());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_magnet_uri_accepts_v1_v2_and_rejects_malformed() {
+        assert!(validate_magnet_uri(
+            "magnet:?xt=urn:btih:cf0e8badfd27dedc8df2fff7c4c2699a7ceb67c5&dn=Qwen4"
+        )
+        .is_ok());
+        assert!(validate_magnet_uri(
+            "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&dn=Base32"
+        )
+        .is_ok());
+        assert!(validate_magnet_uri(
+            "magnet:?xt=urn:btmh:12205945a0826c0ea40e6f8a0b88f7ac73282461abbfefa191654a3911f72776ed95&dn=Kokoro"
+        )
+        .is_ok());
+        let err = validate_magnet_uri("magnet:?xt=urn:btih:abc&dn=Test").unwrap_err();
+        assert!(err.contains("40 hex chars"));
+        assert!(validate_magnet_uri("magnet:?dn=NoHash").is_err());
+    }
 
     #[test]
     fn raise_nofile_limit_meets_or_exceeds_floor() {

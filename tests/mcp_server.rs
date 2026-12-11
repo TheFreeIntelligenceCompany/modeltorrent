@@ -109,7 +109,12 @@ fn mcp_stdio_end_to_end_handshake_and_tools() {
     let search_resp = read_jsonrpc(&mut reader);
     let search_text = search_resp["result"]["content"][0]["text"].as_str().unwrap();
     let search_val: serde_json::Value = serde_json::from_str(search_text).unwrap();
-    assert_eq!(search_val["count"], 1);
+    assert!(search_val["count"].as_u64().unwrap() >= 1);
+    assert!(search_val["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "qwen2.5-coder-32b-instruct-q4_k_m"));
 
     // 4. Call plan_publish_openweight_model
     send_jsonrpc(

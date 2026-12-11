@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,15 @@ pub struct DeleteTorrentQuery {
     /// When `true`, also delete the downloaded model files from disk (default: `false`).
     #[serde(default)]
     pub delete_files: bool,
+    /// Optional guard: refuse (409) unless the id still names the torrent with this infohash.
+    pub infohash: Option<String>,
+}
+
+/// Query parameters for `POST /v1/torrents/{id}/pause` and `/resume`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct InfohashQuery {
+    /// Optional guard: refuse (409) unless the id still names the torrent with this infohash.
+    pub infohash: Option<String>,
 }
 
 /// Response payload for `DELETE /v1/torrents/{id}`.
@@ -205,6 +215,8 @@ pub struct DaemonState {
     cfg: DaemonConfig,
     engine: Arc<ModelTorrentEngine>,
     entries: Arc<RwLock<Vec<ManagedEntry>>>,
+    /// Next torrent id; ids are never reused within a daemon run.
+    next_id: Arc<AtomicUsize>,
 }
 
 impl DaemonState {
@@ -238,6 +250,7 @@ impl DaemonState {
             cfg,
             engine: Arc::new(engine),
             entries: Arc::new(RwLock::new(Vec::new())),
+            next_id: Arc::new(AtomicUsize::new(0)),
         };
 
         if state.cfg.auto_seed {
@@ -327,7 +340,7 @@ impl DaemonState {
 
             {
                 let mut guard = self.entries.write().unwrap();
-                let next_id = guard.iter().map(|e| e.id).max().map(|m| m + 1).unwrap_or(0);
+                let next_id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 guard.push(ManagedEntry {
                     id: next_id,
                     name: created.name.clone(),
@@ -683,7 +696,7 @@ async fn handle_add(
     let stats = snapshot_stats(&handle);
     let id = {
         let mut guard = state.entries.write().unwrap();
-        let next_id = guard.iter().map(|e| e.id).max().map(|m| m + 1).unwrap_or(0);
+        let next_id = state.next_id.fetch_add(1, Ordering::Relaxed);
         guard.push(ManagedEntry {
             id: next_id,
             name: display_name.clone(),
@@ -708,20 +721,39 @@ async fn handle_add(
     }))
 }
 
-async fn handle_pause(
-    State(state): State<DaemonState>,
-    AxumPath(id): AxumPath<usize>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let handle = {
-        let guard = state.entries.read().unwrap();
-        guard.iter().find(|e| e.id == id).map(|e| e.handle.clone())
-    };
-    let Some(handle) = handle else {
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+/// Find torrent `id` (404 if absent). With `infohash`, refuse (409) if the id now names a
+/// different torrent, so a stale client never pauses or deletes the wrong model.
+fn lookup_entry(
+    state: &DaemonState,
+    id: usize,
+    infohash: Option<&str>,
+) -> std::result::Result<(Arc<ManagedTorrent>, String, String), ApiError> {
+    let guard = state.entries.read().unwrap();
+    let Some(e) = guard.iter().find(|e| e.id == id) else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
         ));
     };
+    if infohash.is_some_and(|h| !h.eq_ignore_ascii_case(&e.infohash)) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("torrent id {id} is now {}; refresh and retry", e.name)
+            })),
+        ));
+    }
+    Ok((e.handle.clone(), e.name.clone(), e.infohash.clone()))
+}
+
+async fn handle_pause(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<usize>,
+    Query(query): Query<InfohashQuery>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let (handle, _, _) = lookup_entry(&state, id, query.infohash.as_deref())?;
     state
         .engine
         .session()
@@ -739,17 +771,9 @@ async fn handle_pause(
 async fn handle_resume(
     State(state): State<DaemonState>,
     AxumPath(id): AxumPath<usize>,
+    Query(query): Query<InfohashQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let handle = {
-        let guard = state.entries.read().unwrap();
-        guard.iter().find(|e| e.id == id).map(|e| e.handle.clone())
-    };
-    let Some(handle) = handle else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
-        ));
-    };
+    let (handle, _, _) = lookup_entry(&state, id, query.infohash.as_deref())?;
     state
         .engine
         .session()
@@ -769,19 +793,8 @@ async fn handle_delete(
     AxumPath(id): AxumPath<usize>,
     Query(query): Query<DeleteTorrentQuery>,
 ) -> std::result::Result<Json<DaemonDeleteResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let target = {
-        let guard = state.entries.read().unwrap();
-        guard
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| (e.handle.id(), e.name.clone(), e.infohash.clone()))
-    };
-    let Some((rqbit_id, name, infohash)) = target else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
-        ));
-    };
+    let (handle, name, infohash) = lookup_entry(&state, id, query.infohash.as_deref())?;
+    let rqbit_id = handle.id();
 
     state
         .engine
@@ -945,15 +958,19 @@ impl DaemonClient {
         decode_daemon_json(resp).await
     }
 
-    pub async fn pause(&self, id: usize) -> Result<serde_json::Value> {
+    /// Pause torrent `id`; with `infohash`, the daemon refuses (409) if `id` now names another torrent.
+    pub async fn pause(&self, id: usize, infohash: Option<&str>) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/pause", self.base_url);
-        let resp = self.authed(self.http.post(&url))?.send().await?;
+        let req = with_infohash(self.http.post(&url), infohash);
+        let resp = self.authed(req)?.send().await?;
         decode_daemon_json(resp).await
     }
 
-    pub async fn resume(&self, id: usize) -> Result<serde_json::Value> {
+    /// Resume torrent `id`; `infohash` guards against a reused id as in [`Self::pause`].
+    pub async fn resume(&self, id: usize, infohash: Option<&str>) -> Result<serde_json::Value> {
         let url = format!("{}/v1/torrents/{id}/resume", self.base_url);
-        let resp = self.authed(self.http.post(&url))?.send().await?;
+        let req = with_infohash(self.http.post(&url), infohash);
+        let resp = self.authed(req)?.send().await?;
         decode_daemon_json(resp).await
     }
 
@@ -967,12 +984,14 @@ impl DaemonClient {
         &self,
         id: usize,
         delete_files: bool,
+        infohash: Option<&str>,
     ) -> Result<DaemonDeleteResponse> {
         let url = format!(
             "{}/v1/torrents/{id}?delete_files={delete_files}",
             self.base_url
         );
-        let resp = self.authed(self.http.delete(&url))?.send().await?;
+        let req = with_infohash(self.http.delete(&url), infohash);
+        let resp = self.authed(req)?.send().await?;
         decode_daemon_json(resp).await
     }
 
@@ -1024,6 +1043,14 @@ pub fn validate_magnet_uri(uri: &str) -> std::result::Result<(), String> {
         return Err("invalid magnet URI: missing `xt=urn:btih:<hash>` or `xt=urn:btmh:1220<hash>`".into());
     }
     Ok(())
+}
+
+/// Add the `?infohash=` stale-id guard when the caller knows the torrent's infohash.
+fn with_infohash(req: reqwest::RequestBuilder, infohash: Option<&str>) -> reqwest::RequestBuilder {
+    match infohash {
+        Some(h) => req.query(&[("infohash", h)]),
+        None => req,
+    }
 }
 
 async fn decode_daemon_json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
@@ -1140,7 +1167,7 @@ mod tests {
         assert_eq!(ver.id, id);
 
         // Delete endpoint removes torrent from daemon while preserving files by default
-        let del = client.delete_torrent(id, false).await.unwrap();
+        let del = client.delete_torrent(id, false, None).await.unwrap();
         assert!(del.ok);
         assert!(!del.deleted_files);
         assert!(weight_path.exists());

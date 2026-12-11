@@ -621,9 +621,9 @@ pub async fn run_tui(opts: TuiOptions) -> Result<()> {
                             if let Some(sel) = app.selected_torrent().cloned() {
                                 let is_paused = sel.stats.state == "paused";
                                 let res = if is_paused {
-                                    client.resume(sel.id).await
+                                    client.resume(sel.id, Some(&sel.infohash)).await
                                 } else {
-                                    client.pause(sel.id).await
+                                    client.pause(sel.id, Some(&sel.infohash)).await
                                 };
                                 match res {
                                     Ok(_) => {

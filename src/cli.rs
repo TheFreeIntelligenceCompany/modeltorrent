@@ -2051,7 +2051,7 @@ async fn cmd_daemon(cfg: &AppConfig, args: DaemonArgs, as_json: bool) -> Result<
         }
         DaemonAction::Pause { id } => {
             let client = DaemonClient::new(&daemon_url)?;
-            let resp = client.pause(id).await?;
+            let resp = client.pause(id, None).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
@@ -2061,7 +2061,7 @@ async fn cmd_daemon(cfg: &AppConfig, args: DaemonArgs, as_json: bool) -> Result<
         }
         DaemonAction::Resume { id } => {
             let client = DaemonClient::new(&daemon_url)?;
-            let resp = client.resume(id).await?;
+            let resp = client.resume(id, None).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
@@ -2071,7 +2071,7 @@ async fn cmd_daemon(cfg: &AppConfig, args: DaemonArgs, as_json: bool) -> Result<
         }
         DaemonAction::Rm { id, delete_files } => {
             let client = DaemonClient::new(&daemon_url)?;
-            let resp = client.delete_torrent(id, delete_files).await?;
+            let resp = client.delete_torrent(id, delete_files, None).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {

@@ -276,6 +276,9 @@ pub struct DaemonControlParams {
     pub action: String,
     /// Numeric torrent ID (required for "pause" and "resume").
     pub id: Option<usize>,
+    /// Optional infohash of that torrent (from daemon_status); the daemon refuses the action
+    /// if the ID now names a different torrent.
+    pub infohash: Option<String>,
     /// Optional daemon control URL override.
     pub daemon_url: Option<String>,
 }
@@ -745,7 +748,7 @@ impl ModelTorrentMcp {
                     ErrorData::invalid_params("id is required for action 'pause'", None)
                 })?;
                 let resp = client
-                    .pause(id)
+                    .pause(id, params.infohash.as_deref())
                     .await
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 json_result(&resp)
@@ -755,7 +758,7 @@ impl ModelTorrentMcp {
                     ErrorData::invalid_params("id is required for action 'resume'", None)
                 })?;
                 let resp = client
-                    .resume(id)
+                    .resume(id, params.infohash.as_deref())
                     .await
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 json_result(&resp)

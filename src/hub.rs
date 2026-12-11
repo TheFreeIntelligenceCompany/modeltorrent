@@ -282,6 +282,17 @@ pub async fn serve_hub(
     let app = build_hub_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
+            // Container platforms (Railway, Docker, systemd) stop services with SIGTERM.
+            #[cfg(unix)]
+            {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
         })
         .await

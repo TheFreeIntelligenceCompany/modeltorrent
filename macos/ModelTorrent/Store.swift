@@ -11,8 +11,10 @@ struct Node: Codable, Identifiable, Hashable, Sendable {
     var baseURL: String
 
     static let localID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+    /// `MODELTORRENT_DAEMON_URL` wins, as in the CLI and TUI (only visible when launched from a shell).
     static func local(port: Int) -> Node {
-        Node(id: localID, name: "This Mac", baseURL: "http://127.0.0.1:\(port)")
+        let env = ProcessInfo.processInfo.environment["MODELTORRENT_DAEMON_URL"]
+        return Node(id: localID, name: "This Mac", baseURL: env ?? "http://127.0.0.1:\(port)")
     }
     var isLocal: Bool { id == Self.localID }
 }
@@ -316,7 +318,7 @@ final class DaemonStore {
 
     // MARK: Files
 
-    static func findGGUF(in folder: String) -> String? {
+    nonisolated static func findGGUF(in folder: String) -> String? {
         let root = URL(filePath: folder)
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
                                                       options: [.skipsHiddenFiles]) else { return nil }
@@ -325,7 +327,7 @@ final class DaemonStore {
         return hits.map(\.path).sorted().first
     }
 
-    static func llamaCommand(_ path: String) -> String {
+    nonisolated static func llamaCommand(_ path: String) -> String {
         "llama-cli -m \"\(path.replacingOccurrences(of: "\"", with: "\\\""))\""
     }
 }

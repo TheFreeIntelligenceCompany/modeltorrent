@@ -73,7 +73,7 @@ pub fn read_token_file(path: &Path) -> Result<String> {
             anyhow::bail!("refusing daemon token file {}: it is a symlink", path.display());
         }
     }
-    let mut file = open_nofollow(path)
+    let file = open_nofollow(path)
         .with_context(|| format!("failed to open daemon token file {}", path.display()))?;
     // Checks run on the opened descriptor (fstat), so a swapped path cannot slip through.
     let md = file

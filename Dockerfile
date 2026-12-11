@@ -5,7 +5,7 @@ WORKDIR /src
 COPY Cargo.toml ./
 COPY src ./src
 COPY tests ./tests
-RUN cargo build --release --locked 2>/dev/null || cargo build --release
+RUN cargo build --release
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \

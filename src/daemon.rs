@@ -4,17 +4,18 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use librqbit::api::TorrentIdOrHash;
 use librqbit::ManagedTorrent;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{snapshot_stats, DownloadOptions, EngineConfig, ModelTorrentEngine, TransferSnapshot};
 use crate::hub::{AnnounceRequest, HubClient};
-use crate::manifest::{detect_format, load_manifest, ModelFormat};
+use crate::manifest::{detect_format, load_manifest, verify_directory, ModelFormat, VerificationReport};
 
 /// Configuration for running the persistent ModelTorrent background daemon.
 #[derive(Debug, Clone)]
@@ -112,6 +113,82 @@ pub struct RescanResponse {
     pub total_torrents: usize,
 }
 
+/// Query parameters for `DELETE /v1/torrents/{id}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeleteTorrentQuery {
+    /// When `true`, also delete the downloaded model files from disk (default: `false`).
+    #[serde(default)]
+    pub delete_files: bool,
+}
+
+/// Response payload for `DELETE /v1/torrents/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonDeleteResponse {
+    pub ok: bool,
+    pub id: usize,
+    pub name: String,
+    pub infohash: String,
+    pub deleted_files: bool,
+}
+
+/// Response payload for `GET /v1/torrents/{id}/verify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonVerifyResponse {
+    pub ok: bool,
+    pub id: usize,
+    pub name: String,
+    pub output_folder: PathBuf,
+    pub verified: bool,
+    pub report: VerificationReport,
+}
+
+/// Best-effort raise of the process open-file-descriptor soft limit (`RLIMIT_NOFILE`)
+/// on Unix (especially macOS, where the default soft limit is 256 and multi-shard
+/// OpenWeight models quickly exhaust FDs). Returns the resulting soft limit if known.
+#[cfg(unix)]
+pub fn raise_nofile_limit(target: u64) -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes into the valid `lim` struct on the stack.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    let cur = lim.rlim_cur as u64;
+    if cur >= target {
+        return Some(cur);
+    }
+
+    // On macOS, `setrlimit(RLIMIT_NOFILE, ...)` fails with EINVAL if `rlim_cur` exceeds
+    // `OPEN_MAX` (or `rlim_max` when finite), so clamp gracefully and retry.
+    let hard_cap = if lim.rlim_max == libc::RLIM_INFINITY {
+        target
+    } else {
+        target.min(lim.rlim_max as u64)
+    };
+
+    for candidate in [hard_cap, 10_240, 4_096] {
+        if candidate <= cur {
+            break;
+        }
+        let next = libc::rlimit {
+            rlim_cur: candidate as libc::rlim_t,
+            rlim_max: lim.rlim_max,
+        };
+        // SAFETY: `setrlimit` reads the valid `next` struct on the stack.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+            return Some(candidate);
+        }
+    }
+    Some(cur)
+}
+
+#[cfg(not(unix))]
+pub fn raise_nofile_limit(_target: u64) -> Option<u64> {
+    None
+}
+
 struct ManagedEntry {
     id: usize,
     name: String,
@@ -133,6 +210,10 @@ pub struct DaemonState {
 impl DaemonState {
     /// Start the BitTorrent engine and optionally auto-seed all OpenWeight models in `models_dir`.
     pub async fn start(cfg: DaemonConfig) -> Result<Self> {
+        if let Some(limit) = raise_nofile_limit(65_536) {
+            tracing::info!("daemon RLIMIT_NOFILE soft limit: {limit}");
+        }
+
         std::fs::create_dir_all(&cfg.models_dir).with_context(|| {
             format!(
                 "failed to create models_dir {}",
@@ -246,7 +327,7 @@ impl DaemonState {
 
             {
                 let mut guard = self.entries.write().unwrap();
-                let next_id = guard.len();
+                let next_id = guard.iter().map(|e| e.id).max().map(|m| m + 1).unwrap_or(0);
                 guard.push(ManagedEntry {
                     id: next_id,
                     name: created.name.clone(),
@@ -367,6 +448,8 @@ pub fn build_daemon_router(state: DaemonState) -> Router {
         .route("/v1/status", get(handle_status))
         .route("/v1/torrents/add", post(handle_add))
         .route("/v1/torrents/rescan", post(handle_rescan))
+        .route("/v1/torrents/{id}", delete(handle_delete))
+        .route("/v1/torrents/{id}/verify", get(handle_verify))
         .route("/v1/torrents/{id}/pause", post(handle_pause))
         .route("/v1/torrents/{id}/resume", post(handle_resume))
         .with_state(state)
@@ -575,10 +658,17 @@ async fn handle_add(
     }
 
     let output_folder = handle.output_folder().to_path_buf();
+    if display_name.starts_with("magnet:") {
+        if let Some(folder_name) = output_folder.file_name().and_then(|s| s.to_str()) {
+            if !folder_name.is_empty() && folder_name != "." && folder_name != "/" {
+                display_name = folder_name.to_string();
+            }
+        }
+    }
     let stats = snapshot_stats(&handle);
     let id = {
         let mut guard = state.entries.write().unwrap();
-        let next_id = guard.len();
+        let next_id = guard.iter().map(|e| e.id).max().map(|m| m + 1).unwrap_or(0);
         guard.push(ManagedEntry {
             id: next_id,
             name: display_name.clone(),
@@ -657,6 +747,96 @@ async fn handle_resume(
             )
         })?;
     Ok(Json(serde_json::json!({ "ok": true, "id": id, "action": "resumed" })))
+}
+
+async fn handle_delete(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<usize>,
+    Query(query): Query<DeleteTorrentQuery>,
+) -> std::result::Result<Json<DaemonDeleteResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let target = {
+        let guard = state.entries.read().unwrap();
+        guard
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| (e.handle.id(), e.name.clone(), e.infohash.clone()))
+    };
+    let Some((rqbit_id, name, infohash)) = target else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
+        ));
+    };
+
+    state
+        .engine
+        .session()
+        .delete(TorrentIdOrHash::Id(rqbit_id), query.delete_files)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
+    {
+        let mut guard = state.entries.write().unwrap();
+        guard.retain(|e| e.id != id);
+    }
+
+    Ok(Json(DaemonDeleteResponse {
+        ok: true,
+        id,
+        name,
+        infohash,
+        deleted_files: query.delete_files,
+    }))
+}
+
+async fn handle_verify(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<usize>,
+) -> std::result::Result<Json<DaemonVerifyResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let target = {
+        let guard = state.entries.read().unwrap();
+        guard
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| (e.name.clone(), e.handle.output_folder().to_path_buf()))
+    };
+    let Some((name, output_folder)) = target else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("torrent id {id} not found") })),
+        ));
+    };
+
+    let dir_clone = output_folder.clone();
+    let report = tokio::task::spawn_blocking(move || verify_directory(&dir_clone))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("verify task failed: {e}") })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
+    let verified = report.is_ok();
+    Ok(Json(DaemonVerifyResponse {
+        ok: true,
+        id,
+        name,
+        output_folder,
+        verified,
+        report,
+    }))
 }
 
 /// HTTP client for talking to a locally running `modeltorrent daemon`.
@@ -750,5 +930,124 @@ impl DaemonClient {
             .json::<RescanResponse>()
             .await?;
         Ok(resp)
+    }
+
+    pub async fn delete_torrent(
+        &self,
+        id: usize,
+        delete_files: bool,
+    ) -> Result<DaemonDeleteResponse> {
+        let url = format!(
+            "{}/v1/torrents/{id}?delete_files={delete_files}",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<DaemonDeleteResponse>()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn verify_torrent(&self, id: usize) -> Result<DaemonVerifyResponse> {
+        let url = format!("{}/v1/torrents/{id}/verify", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<DaemonVerifyResponse>()
+            .await?;
+        Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raise_nofile_limit_meets_or_exceeds_floor() {
+        #[cfg(unix)]
+        {
+            let lim = raise_nofile_limit(65_536).expect("unix getrlimit should succeed");
+            assert!(lim >= 1024, "expected raised RLIMIT_NOFILE >= 1024, got {lim}");
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_delete_and_verify_endpoints_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_dir = tmp.path().join("demo-openweight");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let weight_path = model_dir.join("weights.gguf");
+        let mut gguf = b"GGUF".to_vec();
+        gguf.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&weight_path, &gguf).unwrap();
+
+        let manifest = crate::manifest::build_manifest(
+            &model_dir,
+            &crate::manifest::ManifestBuildOptions {
+                name: Some("demo-openweight".into()),
+                license: Some("Apache-2.0".into()),
+                family: Some("demo".into()),
+                parameters: Some("1M".into()),
+                quantization: Some("Q4_K_M".into()),
+            },
+        )
+        .unwrap();
+        crate::manifest::write_manifest(&model_dir, &manifest).unwrap();
+
+        let state = DaemonState::start(DaemonConfig {
+            models_dir: tmp.path().to_path_buf(),
+            persistence_dir: None,
+            control_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            bt_listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            disable_dht: true,
+            disable_trackers: true,
+            enable_upnp: false,
+            auto_seed: true,
+            hub_url: None,
+            advertise_peer: None,
+            seeder_id: None,
+            download_limit_bps: None,
+            upload_limit_bps: None,
+        })
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_daemon_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(&format!("http://{addr}")).unwrap();
+        let st = client.status().await.unwrap();
+        assert_eq!(st.torrent_count, 1);
+        let id = st.torrents[0].id;
+
+        // Verify endpoint checks SHA-256 manifest + GGUF header
+        let ver = client.verify_torrent(id).await.unwrap();
+        assert!(ver.ok);
+        assert!(ver.verified);
+        assert_eq!(ver.id, id);
+
+        // Delete endpoint removes torrent from daemon while preserving files by default
+        let del = client.delete_torrent(id, false).await.unwrap();
+        assert!(del.ok);
+        assert!(!del.deleted_files);
+        assert!(weight_path.exists());
+
+        let st_after = client.status().await.unwrap();
+        assert_eq!(st_after.torrent_count, 0);
+
+        server.abort();
+        state.stop().await;
     }
 }

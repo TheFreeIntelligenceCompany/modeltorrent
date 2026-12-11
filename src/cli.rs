@@ -502,6 +502,16 @@ pub enum DaemonAction {
     Pause { id: usize },
     /// Resume a paused torrent by numeric daemon ID.
     Resume { id: usize },
+    /// Remove a torrent from the daemon by numeric ID (preserves files on disk unless --delete-files is passed).
+    #[command(visible_alias = "remove", visible_alias = "delete")]
+    Rm {
+        id: usize,
+        /// Also delete the downloaded OpenWeight model files from disk.
+        #[arg(long)]
+        delete_files: bool,
+    },
+    /// Verify a daemon-managed OpenWeight model's SHA-256 manifest and weight headers by numeric ID.
+    Verify { id: usize },
     /// Rescan models_dir and auto-seed any newly added OpenWeight models.
     Rescan,
 }
@@ -2055,6 +2065,36 @@ async fn cmd_daemon(cfg: &AppConfig, args: DaemonArgs, as_json: bool) -> Result<
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
                 println!("Resumed torrent [{id}]");
+            }
+            Ok(())
+        }
+        DaemonAction::Rm { id, delete_files } => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let resp = client.delete_torrent(id, delete_files).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "Removed [{}] {} (deleted_files: {})",
+                    resp.id, resp.name, resp.deleted_files
+                );
+            }
+            Ok(())
+        }
+        DaemonAction::Verify { id } => {
+            let client = DaemonClient::new(&daemon_url)?;
+            let resp = client.verify_torrent(id).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{}", render_verification_report(&resp.report));
+            }
+            if !resp.verified {
+                return Err(AppError::verification_failed(format!(
+                    "verification failed for torrent [{}] {}",
+                    resp.id, resp.name
+                ))
+                .into());
             }
             Ok(())
         }

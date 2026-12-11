@@ -16,6 +16,8 @@ use crate::catalog::{is_placeholder_magnet, CatalogEntry, CatalogFeed, SearchFil
 pub const DEFAULT_ANNOUNCE_TTL_SECS: u64 = 180;
 /// Maximum allowed `.torrent` payload (base64-encoded) stored on the discovery hub (2 MiB).
 const MAX_TORRENT_B64_LEN: usize = 2 * 1024 * 1024;
+/// Live seeders kept per listing on a curated hub, so announcers cannot inflate counts without bound.
+const MAX_CURATED_SEEDERS: usize = 256;
 
 /// Announcement sent by a live ModelTorrent seeder to an OpenWeight Discovery Hub.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,7 +187,11 @@ impl HubState {
     /// A curated hub that accepts announcements only for these infohashes.
     pub fn curated(models: Vec<AllowedModel>) -> Result<Self> {
         let mut map = HashMap::new();
+        let mut ids = std::collections::HashSet::new();
         for m in models {
+            let fmt = m.format.to_ascii_lowercase();
+            anyhow::ensure!(matches!(fmt.as_str(), "gguf" | "safetensors" | "onnx" | "mixed"), "allowlist entry '{}' has unsupported format '{}'", m.id, m.format);
+            anyhow::ensure!(ids.insert(m.id.trim().to_ascii_lowercase()), "duplicate id '{}' in allowlist (ids are case-insensitive)", m.id);
             let ih = m.infohash.trim().to_ascii_lowercase();
             anyhow::ensure!(
                 ih.len() == 40 && ih.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -248,13 +254,15 @@ pub async fn serve_hub(
         .with_context(|| format!("failed to bind discovery hub on {listen_addr}"))?;
     let bound_addr = listener.local_addr()?;
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "status": "listening",
         "service": "modeltorrent-hub",
         "listen_addr": bound_addr.to_string(),
         "listen_port": bound_addr.port(),
-        "curated_models": curated,
     });
+    if let Some(n) = curated {
+        payload["curated_models"] = serde_json::json!(n);
+    }
     if let Some(rf) = ready_file {
         crate::config::atomic_write_bytes(rf, serde_json::to_string_pretty(&payload)?.as_bytes())?;
     }
@@ -342,7 +350,7 @@ async fn handle_announce(
         .seeder_id
         .clone()
         .or_else(|| req.peer_addr.clone())
-        .unwrap_or_else(|| format!("anon-{}", req.infohash));
+        .unwrap_or_else(|| format!("anon-{}", req.infohash.trim().to_ascii_lowercase()));
 
     // Curated mode: only approved infohashes, and the listing comes from the allowlist
     // (canonical magnet, no announcer-supplied .torrent), so a seeder can add itself but
@@ -378,7 +386,15 @@ async fn handle_announce(
             torrent_b64: None,
             seeders: HashMap::new(),
         });
-        rec.seeders.insert(seeder_key, LiveSeeder { peer_addr: req.peer_addr, expires_at });
+        // Only a real socket address is passed on to clients; anything else is dropped.
+        let peer_addr = req.peer_addr.as_deref().and_then(|p| p.trim().parse::<SocketAddr>().ok()).map(|a| a.to_string());
+        if rec.seeders.len() >= MAX_CURATED_SEEDERS && !rec.seeders.contains_key(&seeder_key) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "this listing has the maximum number of live seeders" })),
+            ));
+        }
+        rec.seeders.insert(seeder_key, LiveSeeder { peer_addr, expires_at });
         return Ok(Json(AnnounceResponse {
             ok: true,
             id: rec.id.clone(),
@@ -715,12 +731,22 @@ mod tests {
         assert!(got.torrent_b64.is_none());
         assert!(client.get_model("renamed").await.unwrap().is_none());
 
+        let other_ih = "89abcdef0123456789abcdef0123456789abcdef";
         let mut other = forged.clone();
-        other.infohash = "f".repeat(40);
-        other.magnet = format!("magnet:?xt=urn:btih:{}", "f".repeat(40));
-        assert!(client.announce(&other).await.is_err());
+        other.infohash = other_ih.into();
+        other.magnet = format!("magnet:?xt=urn:btih:{other_ih}");
+        let res = reqwest::Client::new().post(format!("http://{addr}/v1/announce")).json(&other).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let mut junk_peer = forged.clone();
+        junk_peer.seeder_id = Some("node-2".into());
+        junk_peer.peer_addr = Some("\u{1b}[31mnot-an-address".into());
+        assert_eq!(client.announce(&junk_peer).await.unwrap().active_seeders, 2);
+        assert_eq!(client.get_model("qwen-0.5b").await.unwrap().unwrap().peers, vec!["10.0.0.1:6881".to_string()]);
 
         assert!(HubState::curated(vec![AllowedModel { infohash: "nothex".into(), ..got_allowed() }]).is_err());
+        assert!(HubState::curated(vec![AllowedModel { format: "exe".into(), ..got_allowed() }]).is_err());
+        assert!(HubState::curated(vec![got_allowed(), AllowedModel { id: "A".into(), infohash: "b".repeat(40), ..got_allowed() }]).is_err());
         server.abort();
     }
 

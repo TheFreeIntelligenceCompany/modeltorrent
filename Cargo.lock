@@ -2298,6 +2298,7 @@ dependencies = [
  "dirs",
  "hex 0.4.3",
  "indicatif",
+ "libc",
  "librqbit",
  "predicates",
  "ratatui",

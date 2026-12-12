@@ -605,6 +605,11 @@ pub enum HubAction {
         /// Write atomic JSON readiness file once listening.
         #[arg(long)]
         ready_file: Option<PathBuf>,
+        /// Curated mode: JSON array of approved models (id, name, family, parameters, format,
+        /// quantization, license, size_bytes, infohash). Other infohashes are rejected, and
+        /// listings use these details instead of what seeders announce.
+        #[arg(long, env = "MODELTORRENT_HUB_ALLOWLIST")]
+        allowlist: Option<PathBuf>,
     },
 }
 
@@ -2350,8 +2355,8 @@ fn cmd_completion(args: CompletionArgs) -> Result<()> {
 
 async fn cmd_hub(args: HubArgs, as_json: bool) -> Result<()> {
     match args.action {
-        HubAction::Serve { listen, ready_file } => {
-            serve_hub(listen, ready_file.as_deref(), as_json).await
+        HubAction::Serve { listen, ready_file, allowlist } => {
+            serve_hub(listen, ready_file.as_deref(), allowlist.as_deref(), as_json).await
         }
     }
 }

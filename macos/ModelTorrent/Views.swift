@@ -52,6 +52,10 @@ struct VerifyBadgeView: View {
             Label("Verified", systemImage: "checkmark.seal.fill")
                 .font(.caption2.weight(.semibold)).foregroundStyle(.green)
                 .help("Every file matches its SHA-256")
+        case .noManifest:
+            Label("No manifest", systemImage: "info.circle")
+                .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                .help("This torrent has no modeltorrent.json manifest (BitTorrent piece hashes still passed).")
         case .failed(let why):
             Label("Verify failed", systemImage: "xmark.seal.fill")
                 .font(.caption2.weight(.semibold)).foregroundStyle(.red)

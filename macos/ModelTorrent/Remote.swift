@@ -33,10 +33,11 @@ struct SSHTarget: Codable, Hashable, Sendable {
 
     /// `ssh -N … -L 127.0.0.1:<local>:127.0.0.1:<remote> -- user@host`, as an argument array (no shell).
     /// The forward listens on loopback only; no -f, so ssh stays our child.
-    func tunnelArguments(localPort: Int) -> [String] {
-        ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
-         "-o", "GatewayPorts=no", "-o", "ForkAfterAuthentication=no"] + commonArguments
-            + ["-L", "127.0.0.1:\(localPort):127.0.0.1:\(remotePort)", "--", destination]
+    func tunnelArguments(localPort: Int, remotePort overrideRemotePort: Int? = nil) -> [String] {
+        let targetPort = overrideRemotePort ?? remotePort
+        return ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+                "-o", "GatewayPorts=no", "-o", "ForkAfterAuthentication=no"] + commonArguments
+            + ["-L", "127.0.0.1:\(localPort):127.0.0.1:\(targetPort)", "--", destination]
     }
 
     /// Experimental: start the remote daemon detached. The remote command is a fixed string.
@@ -76,6 +77,7 @@ final class Tunnel {
     private(set) var state: State = .idle
     private(set) var localPort: Int?
     private var target: SSHTarget?
+    private var forwardRemotePort: Int?
     private var process: Process?
     private var attempts = 0
     private var retry: Task<Void, Never>?
@@ -93,9 +95,10 @@ final class Tunnel {
     /// Where to send the tokenless probe while ssh is setting up the forward.
     var probeURL: URL? { state == .connecting ? url : nil }
 
-    func start(_ target: SSHTarget) {
+    func start(_ target: SSHTarget, remotePort: Int? = nil) {
         stop()
         self.target = target
+        self.forwardRemotePort = remotePort
         attempts = 0
         launch()
     }
@@ -105,6 +108,7 @@ final class Tunnel {
         retry?.cancel()
         retry = nil
         target = nil
+        forwardRemotePort = nil
         if let p = process, p.isRunning { p.terminate() }
         process = nil
         localPort = nil
@@ -125,7 +129,7 @@ final class Tunnel {
         guard let port = Ports.free() else { state = .failed("No free local port."); return }
         let p = Process()
         p.executableURL = URL(filePath: "/usr/bin/ssh")
-        p.arguments = target.tunnelArguments(localPort: port)
+        p.arguments = target.tunnelArguments(localPort: port, remotePort: forwardRemotePort)
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
         let err = PipeTail()
@@ -253,5 +257,109 @@ enum RemoteDaemon {
         } catch {
             return error.localizedDescription
         }
+    }
+}
+
+/// Runs Ollama on an SSH node and forwards its HTTP API to a random local loopback port.
+enum RemoteOllama {
+    static let defaultPort = 11434
+
+    static let locateCommand =
+        #"command -v ollama 2>/dev/null || for p in /opt/homebrew/bin/ollama /usr/local/bin/ollama "$HOME/.ollama/bin/ollama" /Applications/Ollama.app/Contents/Resources/ollama; do [ -x "$p" ] && echo "$p" && exit 0; done; exit 1"#
+
+    nonisolated static func scanCommand(folder: String) -> String {
+        let q = Integrations.shellQuote(folder)
+        return "find \(q) -maxdepth 4 -type f \\( -iname '*.gguf' -o -iname '*.safetensors' \\) 2>/dev/null"
+    }
+
+    nonisolated static func fileSizeCommand(path: String) -> String {
+        let q = Integrations.shellQuote(path)
+        return "stat -f %z \(q) 2>/dev/null || stat -c %s \(q) 2>/dev/null"
+    }
+
+    nonisolated static func ensureAndImportCommand(ollama: String, gguf: String, model: String) throws -> String {
+        let mf = try Integrations.modelfile(gguf: gguf)
+        let qOllama = Integrations.shellQuote(ollama)
+        let qModel = Integrations.shellQuote(model)
+        let qModelfile = Integrations.shellQuote(mf)
+        return """
+        set -e
+        if ! curl -sf http://127.0.0.1:\(defaultPort)/api/tags >/dev/null 2>&1; then
+          nohup \(qOllama) serve >/tmp/modeltorrent-ollama.log 2>&1 </dev/null &
+          i=0
+          while [ "$i" -lt 20 ]; do
+            curl -sf http://127.0.0.1:\(defaultPort)/api/tags >/dev/null 2>&1 && break
+            sleep 0.5
+            i=$((i + 1))
+          done
+        fi
+        curl -sf http://127.0.0.1:\(defaultPort)/api/tags >/dev/null 2>&1 || { echo "ollama serve did not respond on 127.0.0.1:\(defaultPort)" >&2; exit 1; }
+        tmp=$(mktemp /tmp/modeltorrent-modelfile.XXXXXX)
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s' \(qModelfile) > "$tmp"
+        \(qOllama) create \(qModel) -f "$tmp"
+        """
+    }
+
+    static func probeInstalled(_ target: SSHTarget) async -> String? {
+        guard target.problem == nil,
+              let r = try? await Subprocess.run(URL(filePath: "/usr/bin/ssh"),
+                                                target.commonArguments + ["--", target.destination, locateCommand]),
+              r.status == 0 else { return nil }
+        let path = r.out.split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        return path.isEmpty ? nil : path
+    }
+
+    static func scanWeights(_ target: SSHTarget, folder: String, name: String) async -> Integrations.Weights {
+        guard target.problem == nil,
+              let r = try? await Subprocess.run(URL(filePath: "/usr/bin/ssh"),
+                                                target.commonArguments + ["--", target.destination, scanCommand(folder: folder)]),
+              r.status == 0 else { return Integrations.Weights(gguf: nil, hasSafetensors: false) }
+        var ggufs: [String] = []
+        var safetensors = false
+        for raw in r.out.split(separator: "\n") {
+            let p = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { continue }
+            let ext = URL(filePath: p).pathExtension.lowercased()
+            if ext == "gguf" { ggufs.append(p) }
+            else if ext == "safetensors" { safetensors = true }
+        }
+        return Integrations.Weights(gguf: Integrations.pickGGUF(ggufs, name: name), hasSafetensors: safetensors)
+    }
+
+    static func fileSize(_ target: SSHTarget, path: String) async -> UInt64? {
+        guard target.problem == nil,
+              let r = try? await Subprocess.run(URL(filePath: "/usr/bin/ssh"),
+                                                target.commonArguments + ["--", target.destination, fileSizeCommand(path: path)]),
+              r.status == 0 else { return nil }
+        return UInt64(r.out.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func ensureAndImport(_ target: SSHTarget, ollama: String, gguf: String, name: String) async throws -> String {
+        if let problem = target.problem {
+            throw NSError(domain: "ModelTorrent", code: 1, userInfo: [NSLocalizedDescriptionKey: problem])
+        }
+        let model = Integrations.modelName(name)
+        let cmd = try ensureAndImportCommand(ollama: ollama, gguf: gguf, model: model)
+        let r = try await Subprocess.run(URL(filePath: "/usr/bin/ssh"),
+                                         target.commonArguments + ["--", target.destination, cmd],
+                                         merge: true)
+        if r.status == 0 { return model }
+        let tail = r.out.split(separator: "\n").suffix(3).joined(separator: "\n")
+        throw NSError(domain: "ModelTorrent", code: Int(r.status),
+                      userInfo: [NSLocalizedDescriptionKey: tail.isEmpty ? "Remote Ollama failed." : tail])
+    }
+
+    static func probeEndpoint(_ baseURL: URL) async -> Bool {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2
+        cfg.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: baseURL.appending(path: "api/tags"))
+        req.httpMethod = "GET"
+        guard let (_, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else { return false }
+        return (200..<300).contains(http.statusCode)
     }
 }

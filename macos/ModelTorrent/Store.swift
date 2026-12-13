@@ -51,7 +51,24 @@ struct Sample: Identifiable, Sendable {
 enum VerifyBadge: Equatable {
     case running
     case passed
+    case noManifest
     case failed(String)
+}
+
+enum RemoteOllamaState: Equatable {
+    case idle
+    case checking
+    case installed(String)
+    case missing
+}
+
+struct OllamaEndpoint: Equatable, Sendable {
+    var nodeID: UUID
+    var nodeName: String
+    var model: String
+    var localPort: Int
+    var baseURL: String { "http://127.0.0.1:\(localPort)" }
+    var openAIBaseURL: String { "\(baseURL)/v1" }
 }
 
 @MainActor
@@ -96,6 +113,10 @@ final class DaemonStore {
 
     /// The SSH tunnel for the selected node, when it is an SSH node.
     let tunnel = Tunnel()
+    /// Dedicated SSH tunnel forwarding a remote node's Ollama (127.0.0.1:11434) to a random local port.
+    let ollamaTunnel = Tunnel()
+    private(set) var remoteOllamaState: RemoteOllamaState = .idle
+    private(set) var ollamaEndpoint: OllamaEndpoint?
 
     // Polling
     private var visibleSurfaces = 0
@@ -121,7 +142,10 @@ final class DaemonStore {
            remoteNodes.contains(where: { $0.id == id }) {
             selectedNodeID = id
         }
-        if let ssh = node.ssh { tunnel.start(ssh) }
+        if let ssh = node.ssh {
+            tunnel.start(ssh)
+            probeRemoteOllama(for: node)
+        }
     }
 
     /// Called when the app quits: end the ssh process this app started.
@@ -219,13 +243,19 @@ final class DaemonStore {
             Notifier.post(id: t.infohash, title: "Download finished", body: t.name)
             Task { await self.verify(t, notify: true) }
         }
-        if node.isLocal {
+        if node.isLocal || node.ssh != nil {
+            let ssh = node.ssh
             for t in new.torrents where t.stats.finished && !scanning.contains(t.infohash)
                 && (old[t.infohash]?.stats.finished != true || weights[t.infohash] == nil) {
                 scanning.insert(t.infohash)
                 let (nodeID, folder, name, hash) = (selectedNodeID, t.outputFolder, t.name, t.infohash)
                 Task {
-                    let w = await Task.detached { Integrations.scan(folder, name: name) }.value
+                    let w: Integrations.Weights
+                    if let ssh {
+                        w = await RemoteOllama.scanWeights(ssh, folder: folder, name: name)
+                    } else {
+                        w = await Task.detached { Integrations.scan(folder, name: name) }.value
+                    }
                     scanning.remove(hash)
                     if nodeID == selectedNodeID { weights[hash] = w }
                 }
@@ -251,9 +281,26 @@ final class DaemonStore {
         tokens.clear()
         failures = 0
         tunnel.stop()
-        if let ssh = node.ssh { tunnel.start(ssh) }
+        ollamaTunnel.stop()
+        ollamaEndpoint = nil
+        remoteOllamaState = .idle
+        if let ssh = node.ssh {
+            tunnel.start(ssh)
+            probeRemoteOllama(for: node)
+        }
         connection = .connecting
         restartPolling()
+    }
+
+    private func probeRemoteOllama(for targetNode: Node) {
+        guard let ssh = targetNode.ssh else { remoteOllamaState = .idle; return }
+        let nodeID = targetNode.id
+        remoteOllamaState = .checking
+        Task {
+            let path = await RemoteOllama.probeInstalled(ssh)
+            guard nodeID == selectedNodeID else { return }
+            remoteOllamaState = path.map { .installed($0) } ?? .missing
+        }
     }
 
     /// Returns an error message, or nil on success.
@@ -378,6 +425,14 @@ final class DaemonStore {
         await run(h) { try await self.call { try await $0.remove(id, infohash: h, deleteFiles: deleteFiles) } }
     }
 
+    nonisolated static func isMissingManifest(_ error: Error) -> Bool {
+        if case DaemonClient.Failure.http(400, let msg) = error,
+           msg?.localizedCaseInsensitiveContains("manifest not found") == true {
+            return true
+        }
+        return false
+    }
+
     func verify(_ t: Torrent, notify: Bool = false) async {
         guard let id = currentID(t.infohash) else { return }
         let nodeID = selectedNodeID
@@ -393,7 +448,11 @@ final class DaemonStore {
             }
         } catch {
             guard nodeID == selectedNodeID else { return }
-            verifyBadge[t.infohash] = .failed(error.localizedDescription)
+            if Self.isMissingManifest(error) {
+                verifyBadge[t.infohash] = notify ? nil : .noManifest
+            } else {
+                verifyBadge[t.infohash] = .failed(error.localizedDescription)
+            }
         }
     }
 
@@ -493,9 +552,13 @@ final class DaemonStore {
         return true
     }
 
-    // MARK: Other apps (This Mac only)
+    // MARK: Other apps
 
     func openWithOllama(_ t: Torrent) async {
+        if node.ssh != nil {
+            await openWithRemoteOllama(t)
+            return
+        }
         guard let gguf = weights[t.infohash]?.gguf else { return }
         rowInfo[t.infohash] = "Importing into Ollama…"
         do {
@@ -504,6 +567,64 @@ final class DaemonStore {
         } catch {
             rowInfo[t.infohash] = "Ollama: \(error.localizedDescription)"
         }
+    }
+
+    func openWithRemoteOllama(_ t: Torrent) async {
+        guard let ssh = node.ssh, let gguf = weights[t.infohash]?.gguf else { return }
+        let nodeID = selectedNodeID
+        let nodeName = node.name
+        let ollamaPath: String
+        if case .installed(let p) = remoteOllamaState {
+            ollamaPath = p
+        } else if let p = await RemoteOllama.probeInstalled(ssh) {
+            guard nodeID == selectedNodeID else { return }
+            remoteOllamaState = .installed(p)
+            ollamaPath = p
+        } else {
+            guard nodeID == selectedNodeID else { return }
+            remoteOllamaState = .missing
+            rowInfo[t.infohash] = "Ollama is not installed on \(nodeName)."
+            return
+        }
+
+        rowInfo[t.infohash] = "Starting Ollama & importing on \(nodeName)…"
+        do {
+            let model = try await RemoteOllama.ensureAndImport(ssh, ollama: ollamaPath, gguf: gguf, name: t.name)
+            guard nodeID == selectedNodeID else { return }
+            rowInfo[t.infohash] = "Forwarding Ollama from \(nodeName)…"
+            ollamaTunnel.start(ssh, remotePort: RemoteOllama.defaultPort)
+            var readyPort: Int?
+            for _ in 0..<20 {
+                guard nodeID == selectedNodeID else { ollamaTunnel.stop(); return }
+                if case .failed(let why) = ollamaTunnel.state {
+                    throw NSError(domain: "ModelTorrent", code: 1, userInfo: [NSLocalizedDescriptionKey: why])
+                }
+                if let probe = ollamaTunnel.probeURL, let port = ollamaTunnel.localPort,
+                   await RemoteOllama.probeEndpoint(probe) {
+                    ollamaTunnel.markConnected(probe)
+                    readyPort = port
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard nodeID == selectedNodeID else { ollamaTunnel.stop(); return }
+            guard let port = readyPort else {
+                ollamaTunnel.stop()
+                throw NSError(domain: "ModelTorrent", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for forwarded Ollama endpoint."])
+            }
+            let ep = OllamaEndpoint(nodeID: nodeID, nodeName: nodeName, model: model, localPort: port)
+            ollamaEndpoint = ep
+            rowInfo[t.infohash] = "Serving \(model) via \(ep.baseURL) (OpenAI: \(ep.openAIBaseURL))"
+        } catch {
+            guard nodeID == selectedNodeID else { return }
+            rowInfo[t.infohash] = "Remote Ollama: \(error.localizedDescription)"
+        }
+    }
+
+    func stopRemoteOllama() {
+        ollamaTunnel.stop()
+        ollamaEndpoint = nil
     }
 
     func openWithLMStudio(_ t: Torrent) async {

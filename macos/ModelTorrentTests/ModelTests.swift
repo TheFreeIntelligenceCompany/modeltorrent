@@ -216,4 +216,28 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(RemoteDaemon.catTokenCommand.contains("Library/Application Support/modeltorrent/daemon.token"))
         XCTAssertTrue(RemoteDaemon.catTokenCommand.contains(".config/modeltorrent/daemon.token"))
     }
+
+    func testRemoteOllamaAndMissingManifest() throws {
+        let target = SSHTarget(host: "mac-studio", user: "agent", remotePort: 7878)
+        XCTAssertEqual(
+            target.tunnelArguments(localPort: 54321, remotePort: RemoteOllama.defaultPort).suffix(4),
+            ["-L", "127.0.0.1:54321:127.0.0.1:11434", "--", "agent@mac-studio"]
+        )
+
+        let scan = RemoteOllama.scanCommand(folder: "/Volumes/FreePiBackup/Model's Dir")
+        XCTAssertTrue(scan.contains("'/Volumes/FreePiBackup/Model'\\''s Dir'"), scan)
+
+        let cmd = try RemoteOllama.ensureAndImportCommand(
+            ollama: "/opt/homebrew/bin/ollama",
+            gguf: "/Volumes/FreePiBackup/ModelTorrent/Qwen4-35B-A3B-GGUF/qwen4.gguf",
+            model: "qwen4-35b-a3b-gguf"
+        )
+        XCTAssertTrue(cmd.contains("127.0.0.1:11434/api/tags"))
+        XCTAssertTrue(cmd.contains("'/opt/homebrew/bin/ollama' create 'qwen4-35b-a3b-gguf' -f \"$tmp\""))
+        XCTAssertThrowsError(try RemoteOllama.ensureAndImportCommand(ollama: "/usr/bin/ollama", gguf: "/m/a.gguf\nSYSTEM x", model: "m"))
+
+        XCTAssertTrue(DaemonStore.isMissingManifest(DaemonClient.Failure.http(400, "manifest not found at /x/modeltorrent.json")))
+        XCTAssertFalse(DaemonStore.isMissingManifest(DaemonClient.Failure.http(400, "checksum mismatch")))
+        XCTAssertFalse(DaemonStore.isMissingManifest(DaemonClient.Failure.http(404, "manifest not found")))
+    }
 }

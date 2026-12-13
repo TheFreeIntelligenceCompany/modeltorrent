@@ -130,6 +130,9 @@ private struct TorrentList: View {
             } else {
                 VStack(spacing: 0) {
                     chartHeader
+                    if let ep = store.ollamaEndpoint {
+                        ollamaBanner(ep)
+                    }
                     if rows.isEmpty {
                         ContentUnavailableView(emptyTitle, systemImage: filter.symbol,
                                                description: Text("Paste a magnet link with Add, or drop a .torrent file here."))
@@ -176,14 +179,24 @@ private struct TorrentList: View {
         } message: { t in
             Text("The daemon stops downloading and seeding it. The files in \(t.outputFolder) stay on disk unless you choose Delete Files, which can’t be undone.")
         }
-        .confirmationDialog("Open “\(toOllama?.name ?? "")” with Ollama?", isPresented: Binding(
-            get: { toOllama != nil }, set: { if !$0 { toOllama = nil } }
-        ), presenting: toOllama) { t in
-            Button("Import and Open") { Task { await store.openWithOllama(t) } }
+        .confirmationDialog(
+            store.node.ssh != nil
+                ? "Run “\(toOllama?.name ?? "")” on \(store.node.name) with Ollama?"
+                : "Open “\(toOllama?.name ?? "")” with Ollama?",
+            isPresented: Binding(get: { toOllama != nil }, set: { if !$0 { toOllama = nil } }),
+            presenting: toOllama
+        ) { t in
+            Button(store.node.ssh != nil ? "Import and Forward" : "Import and Open") {
+                Task { await store.openWithOllama(t) }
+            }
             Button("Cancel", role: .cancel) {}
         } message: { t in
-            let size = store.weights[t.infohash]?.gguf.map { Fmt.bytes(Integrations.fileSize($0)) } ?? "?"
-            Text("Ollama copies the GGUF into its own model storage, so this uses about \(size) more disk space. Then Terminal opens with “ollama run \(Integrations.modelName(t.name))”.")
+            if store.node.ssh != nil {
+                Text("Imports “\(Integrations.modelName(t.name))” into Ollama on \(store.node.name) (using extra disk space equal to the GGUF size) and forwards Ollama to a random local port on this Mac.")
+            } else {
+                let size = store.weights[t.infohash]?.gguf.map { Fmt.bytes(Integrations.fileSize($0)) } ?? "?"
+                Text("Ollama copies the GGUF into its own model storage, so this uses about \(size) more disk space. Then Terminal opens with “ollama run \(Integrations.modelName(t.name))”.")
+            }
         }
     }
 
@@ -208,6 +221,24 @@ private struct TorrentList: View {
             BandwidthChart(samples: store.history).frame(height: 110)
         }
         .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 10)
+    }
+
+    private func ollamaBanner(_ ep: OllamaEndpoint) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "network").foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Ollama on \(ep.nodeName): \(ep.model)")
+                    .font(.caption.weight(.semibold))
+                Text("\(ep.baseURL)  ·  OpenAI: \(ep.openAIBaseURL)")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Spacer()
+            Button("Copy URL") { copy(ep.baseURL) }.controlSize(.small)
+            Button("Copy /v1") { copy(ep.openAIBaseURL) }.controlSize(.small)
+            Button("Stop") { store.stopRemoteOllama() }.controlSize(.small)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 8)
+        .background(.quaternary.opacity(0.45))
     }
 
     private func stat(_ title: String, _ symbol: String, _ value: String, _ tint: Color) -> some View {
@@ -303,7 +334,23 @@ private struct TorrentActions: View {
         Button("Copy Path") { copy(torrent.outputFolder) }
         if !local {
             Button("Copy llama-cli Command" + suffix) {}.disabled(true)
-            Button("Open with Ollama" + suffix) {}.disabled(true)
+            if store.node.ssh != nil {
+                let noFile = w == nil ? " (looking for model file…)" : " (no model file found)"
+                switch store.remoteOllamaState {
+                case .checking:
+                    Button("Run on \(store.node.name) with Ollama (checking…)") {}.disabled(true)
+                case .missing:
+                    Button("Run on \(store.node.name) with Ollama (Ollama not installed)") {}.disabled(true)
+                case .installed, .idle:
+                    if w?.gguf != nil {
+                        Button("Run on \(store.node.name) with Ollama…", action: onOllama)
+                    } else {
+                        Button("Run on \(store.node.name) with Ollama" + (w?.hasSafetensors == true ? " (needs a .gguf)" : noFile)) {}.disabled(true)
+                    }
+                }
+            } else {
+                Button("Open with Ollama" + suffix) {}.disabled(true)
+            }
             Button("Open with LM Studio" + suffix) {}.disabled(true)
         } else {
             // Always list these; when they can't run, show them disabled with the reason.
